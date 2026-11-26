@@ -1,29 +1,24 @@
 """Dask on Slurm for the RS-DAT workspace (installed by src-component-rsdat).
 
 RSDATSLURMCluster is dask_jobqueue.SLURMCluster for a workspace that shares no filesystem or
-private network with the cluster. Where the scheduler runs depends on ``rsdat.scheduler-location``
-(set by the component):
+private network with the cluster, in a JupyterHub where every user has their own Unix account:
 
-- ``cluster`` (default): the scheduler runs as a Slurm job too. Scheduler and workers talk over
-  the cluster's internal network, and the scheduler job opens a reverse SSH tunnel to this
-  workspace, which the notebook (and the Dask sidebar and dashboard) connect through. Only the
-  cluster opens connections, so this works when the workspace can't reach the compute nodes.
-  The SSH key may only open listening ports on the workspace's 127.0.0.1 (authorized_keys
-  options set by the component).
-- ``workspace``: the scheduler runs in this JupyterLab, as with SLURMCluster. Workers reach it at
-  ``rsdat.scheduler-contact-host``. For the other direction, ``rsdat.worker-route``:
+- The scheduler runs in the user's JupyterLab (one cluster at a time per user: the scheduler
+  listens on the user's own port, ``jobqueue.slurm.scheduler-options.port``). Workers reach it
+  at ``rsdat.scheduler-contact-host``.
+- For the other direction, a small gateway job on the cluster runs a SOCKS proxy on a Unix
+  socket on its node and forwards it with ``ssh -R <socket here>:<socket there>`` into this
+  workspace, as the user, to a socket in their own directory (``rsdat.gateway.socket-dir``,
+  mode 700): only they (and root) can use it. This process connects to addresses in
+  ``rsdat.gateway.network`` (the workers) through it; other connections go directly. The
+  proxy only connects to that network. The SSH server for these tunnels (``rsdat.tunnel``)
+  allows nothing but remote forwards to Unix sockets.
 
-  - ``gateway``: a small gateway job on the cluster opens a reverse dynamic SSH forward
-    (``ssh -R 127.0.0.1:<port>``) to this workspace, i.e. a SOCKS proxy into the cluster. This
-    process connects to addresses in ``rsdat.gateway.network`` (the workers) through it; other
-    connections go directly. For when the workspace can't connect to the compute nodes.
-  - ``direct``: the scheduler connects to the workers directly.
-
-In both, TLS is on when the dask config requires encryption (``distributed.comm.require-encryption``,
-set by the component), with the workspace's certificates (``distributed.comm.tls.*``).
-dask-jobqueue itself only passes certificate *file paths* to the jobs, which assumes a shared
-filesystem; here the job script writes the certificates (and the tunnel key) to the node's local
-scratch when the job starts (mode 600, removed when the job ends).
+TLS is on when the dask config requires encryption (``distributed.comm.require-encryption``),
+with the user's own CA and certificate (``distributed.comm.tls.*``, set per user by the
+component). dask-jobqueue itself only passes certificate *file paths* to the jobs, which assumes
+a shared filesystem; here the job script writes the certificates (and the tunnel key) to the
+node's local scratch when the job starts (mode 600, removed when the job ends).
 
     from rsdat_dask import RSDATSLURMCluster
     from distributed import Client
@@ -37,6 +32,7 @@ import ipaddress
 import json
 import logging
 import os
+import secrets
 import select
 import shlex
 import socket
@@ -50,16 +46,12 @@ import dask
 from dask_jobqueue import SLURMCluster
 from dask_jobqueue.slurm import SLURMJob
 from distributed.comm import tcp as _tcp
-from distributed.core import rpc
-from distributed.deploy.spec import ProcessInterface
 from distributed.security import Security
-from distributed.utils import format_dashboard_link
 from tornado.ioloop import PeriodicCallback
-from tornado.iostream import StreamClosedError
+from tornado.iostream import IOStream, StreamClosedError
 from tornado.tcpclient import TCPClient
 
-__all__ = ["RSDATSLURMCluster", "RSDATSLURMJob", "RSDATSchedulerJob", "RSDATRemoteScheduler",
-           "RSDATGatewayJob", "worker_scheduler_address"]
+__all__ = ["RSDATSLURMCluster", "RSDATSLURMJob", "RSDATGatewayJob", "worker_scheduler_address"]
 
 logger = logging.getLogger(__name__)
 
@@ -68,20 +60,8 @@ REMOTE_TLS_DIR = "$RSDAT_TLS_DIR"
 _PEM_DELIMITER = "RSDAT_PEM_END"
 
 
-def scheduler_on_cluster():
-    return dask.config.get("rsdat.scheduler-location", default="workspace") == "cluster"
-
-
-def uses_gateway():
-    """Scheduler on the workspace, workers reached through the gateway job."""
-    return (not scheduler_on_cluster()
-            and dask.config.get("rsdat.worker-route", default="direct") == "gateway")
-
-
 def worker_scheduler_address(scheduler_address, contact_host=None):
     """The scheduler address to give the workers: same protocol and port, other host."""
-    if contact_host is None and scheduler_on_cluster():
-        return scheduler_address      # workers get the scheduler's address in the cluster
     if contact_host is None:
         contact_host = dask.config.get("rsdat.scheduler-contact-host", default=None)
     if not contact_host or not scheduler_address:
@@ -172,15 +152,15 @@ class RSDATSLURMJob(SLURMJob):
         )
 
 
-def _free_local_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
 def _read(value):
-    with open(value) as f:
+    with open(os.path.expanduser(value)) as f:
         return f.read()
+
+
+def _tunnel_user(tunnel):
+    """The tunnel logs in as this user on the workspace (default: whoever runs this process)."""
+    import pwd
+    return tunnel.get("user") or pwd.getpwuid(os.getuid()).pw_name
 
 
 def _tunnel_files(tunnel):
@@ -196,7 +176,7 @@ def _tunnel_files(tunnel):
 
 def _ssh(tunnel, *options):
     """ssh command (one shell line) for the tunnel to the workspace; forwards in "${fwd[@]}"."""
-    dest = f"{tunnel.get('user', 'rsdat')}@{tunnel['host']}"
+    dest = f"{_tunnel_user(tunnel)}@{tunnel['host']}"
     return " ".join(["ssh", "-N", "-p", str(int(tunnel.get("port", 22))),
                      '-i "$RSDAT_TLS_DIR/tunnel.key"', "-o BatchMode=yes", "-o IdentitiesOnly=yes",
                      '-o UserKnownHostsFile="$RSDAT_TLS_DIR/known_hosts"',
@@ -304,201 +284,104 @@ async def _submit(job):
         raise RuntimeError(_refused_hint(job, e)) from None
 
 
-class RSDATSchedulerJob(SLURMJob):
-    """The Slurm job that runs the Dask scheduler on the cluster and the reverse SSH tunnel to
-    this workspace (rsdat.scheduler-location: cluster).
+# Runs in the gateway job (with the workers' Python): a SOCKS5 proxy (no authentication) on a
+# Unix socket in the job's private directory on the node, which the job's ssh forwards into the
+# workspace. It only connects to addresses in the worker network. A CONNECT to the name
+# "rsdat-lease" is the lease instead: held open by the workspace process that submitted the job.
+# When that process ends in any way (also a crash or kill -9), its lease closes; after <idle>
+# seconds without one, the proxy exits and the job ends.
+_GATEWAY_PROXY = r"""
+import asyncio, ipaddress, os, socket, struct, sys, time
+path, idle, net = sys.argv[1], float(sys.argv[2]), ipaddress.ip_network(sys.argv[3], strict=False)
+state = {"leases": 0, "last": time.monotonic()}
 
-    The job script: the workers' prologue (log file, worker-network address, container
-    settings), the TLS files and the tunnel key, then the scheduler in the background and the
-    tunnel (restarted when it drops). The job ends when the scheduler ends, or when the tunnel
-    can't be opened for a while (nobody can reach the scheduler anymore)."""
-
-    def __init__(self, tunnel_port, dashboard_port, security=None, **kwargs):
-        cfg = dask.config.get("rsdat.scheduler", default={}) or {}
-        tunnel = dask.config.get("rsdat.tunnel", default={}) or {}
-        prologue = list(dask.config.get(f"jobqueue.{self.config_name}.job-script-prologue",
-                                        default=None) or [])
-        remote_security, tls_lines = ship_worker_security(security, private_dir=False)
-        super().__init__(
-            scheduler="tcp://scheduler-placeholder:0",
-            name="dask-scheduler",
-            job_name="dask-scheduler",
-            cores=cfg.get("cores", 1),
-            processes=1,
-            memory=cfg.get("memory", "2GiB"),
-            walltime=cfg.get("walltime"),
-            job_extra_directives=list(cfg.get("job-extra-directives") or []),
-            job_script_prologue=prologue,
-            **kwargs,
-        )
-        python = dask.config.get(f"jobqueue.{self.config_name}.python")
-        self._job_script_prologue = (list(self._job_script_prologue) + _private_dir_lines()
-                                     + tls_lines + _tunnel_files(tunnel))
-        self._command_template = self._scheduler_and_tunnel(
-            python, remote_security, tunnel, tunnel_port, dashboard_port, cfg)
-
-    @staticmethod
-    def _scheduler_and_tunnel(python, security, tunnel, tunnel_port, dashboard_port, cfg):
-        q = shlex.quote
-        tls = security is not None and bool(security.tls_worker_cert)
-        sched = [python, "-m", "distributed.cli.dask_scheduler",
-                 '--host "${RSDAT_WORKER_IP:-$(hostname)}"', "--port 0",
-                 "--dashboard-address 127.0.0.1:0",
-                 '--scheduler-file "$RSDAT_TLS_DIR/scheduler.json"']
-        env = []
-        if tls:
-            sched += ["--protocol tls", f'--tls-ca-file "{security.tls_ca_file}"',
-                      f'--tls-cert "{security.tls_worker_cert}"',
-                      f'--tls-key "{security.tls_worker_key}"']
-            if security.require_encryption:
-                env.append("export DASK_DISTRIBUTED__COMM__REQUIRE_ENCRYPTION=True")
-        idle = cfg.get("idle-timeout")
-        if idle:
-            sched.append(f"--idle-timeout {q(str(idle))}")
-        ssh, dest = _ssh(tunnel)
-        give_up = int(cfg.get("tunnel-give-up", 600))
-        return "\n".join(env + [
-            # the scheduler, in the background; its address is in the scheduler file
-            " ".join(sched) + " &",
-            "RSDAT_SCHED_PID=$!",
-            "RSDAT_SSH_PID=",
-            'trap \'kill $RSDAT_SSH_PID $RSDAT_SCHED_PID 2>/dev/null; rm -rf "$RSDAT_TLS_DIR"\' EXIT',
-            "for _ in $(seq 300); do",
-            '    [ -s "$RSDAT_TLS_DIR/scheduler.json" ] && break',
-            '    kill -0 $RSDAT_SCHED_PID 2>/dev/null || { echo "rsdat: the scheduler stopped" >&2; exit 1; }',
-            "    sleep 1",
-            "done",
-            'RSDAT_SCHED_ADDR=$(sed -nE \'s|.*"address": *"[a-z]+://([^"]+)".*|\\1|p\' "$RSDAT_TLS_DIR/scheduler.json" | head -1)',
-            'RSDAT_DASH_PORT=$(sed -nE \'s|.*"dashboard": *([0-9]+).*|\\1|p\' "$RSDAT_TLS_DIR/scheduler.json" | head -1)',
-            'test -n "$RSDAT_SCHED_ADDR" || { echo "rsdat: no scheduler address" >&2; exit 1; }',
-            'echo "rsdat: scheduler at $RSDAT_SCHED_ADDR, tunnel to ' + dest + '"',
-            # workspace 127.0.0.1:<tunnel port> -> scheduler; :<dashboard port> -> dashboard
-            f'fwd=(-R "127.0.0.1:{int(tunnel_port)}:$RSDAT_SCHED_ADDR")',
-            f'[ -n "$RSDAT_DASH_PORT" ] && fwd+=(-R "127.0.0.1:{int(dashboard_port)}:127.0.0.1:$RSDAT_DASH_PORT")',
-            # keep the tunnel up while the scheduler runs; give up after a while without one
-            "RSDAT_TUNNEL_OK=$(date +%s)",
-            "while kill -0 $RSDAT_SCHED_PID 2>/dev/null; do",
-            "    RSDAT_SSH_START=$(date +%s)",
-            "    " + ssh + " &",
-            "    RSDAT_SSH_PID=$!",
-            "    wait -n $RSDAT_SCHED_PID $RSDAT_SSH_PID",
-            "    kill -0 $RSDAT_SCHED_PID 2>/dev/null || break",
-            "    now=$(date +%s)",
-            # a tunnel that stayed up for a minute was working: count from now
-            "    [ $((now - RSDAT_SSH_START)) -ge 60 ] && RSDAT_TUNNEL_OK=$now",
-            f"    if [ $((now - RSDAT_TUNNEL_OK)) -ge {give_up} ]; then",
-            f'        echo "rsdat: no tunnel to {dest} for {give_up}s, stopping the scheduler" >&2',
-            "        kill $RSDAT_SCHED_PID; break",
-            "    fi",
-            '    echo "rsdat: tunnel closed, reconnecting" >&2',
-            "    sleep 10",
-            "done",
-            "wait $RSDAT_SCHED_PID",
-        ])
-
-
-class RSDATRemoteScheduler(ProcessInterface):
-    """The cluster's scheduler as seen from this workspace: submits RSDATSchedulerJob and waits
-    until the scheduler answers through the tunnel.
-
-    address / contact_address: the scheduler's address in the cluster (given to the workers);
-    external_address: the tunnel on this workspace (used by the cluster object and clients)."""
-
-    def __init__(self, security=None, protocol=None, **_scheduler_options):
-        super().__init__()
-        self.security = security
-        self.job = None
-        self.contact_address = None
-        self.external_address = None
-        self.dashboard_port = None
-
-    async def start(self):
-        cfg = dask.config.get("rsdat.scheduler", default={}) or {}
-        tunnel_port, dashboard_port = _free_local_port(), _free_local_port()
-        while dashboard_port == tunnel_port:
-            dashboard_port = _free_local_port()
-        self.job = RSDATSchedulerJob(tunnel_port, dashboard_port, security=self.security)
-        await _submit(self.job)
-        tls = self.security is not None and self.security.get_tls_config_for_role("client").get("cert")
-        address = f"{'tls' if tls else 'tcp'}://127.0.0.1:{tunnel_port}"
-        timeout = float(cfg.get("start-timeout", 900))
-        deadline = time.monotonic() + timeout
-        logger.info("Waiting for scheduler job %s (tunnel %s)", self.job.job_id, address)
-        connection_args = self.security.get_connection_args("client") if self.security else {}
-        unknown_since = None
+async def pipe(reader, writer):
+    try:
         while True:
-            try:
-                async with rpc(address, timeout=5, connection_args=connection_args) as r:
-                    identity = await r.identity()
+            data = await reader.read(65536)
+            if not data:
                 break
-            except (OSError, asyncio.TimeoutError):
-                state = await _job_state(self.job)
-                unknown_since = (unknown_since or time.monotonic()) if state == "UNKNOWN" else None
-                if unknown_since and time.monotonic() - unknown_since > SLURM_UNKNOWN_LIMIT:
-                    await self.job.close()
-                    raise RuntimeError(_slurm_hint(
-                        f"squeue failed for {SLURM_UNKNOWN_LIMIT} s while waiting for scheduler job {self.job.job_id}"))
-                if state not in _ALIVE:
-                    raise RuntimeError(
-                        f"Dask scheduler job {self.job.job_id} ended ({state}) before it could be "
-                        "reached through the tunnel; see its log on the cluster "
-                        "(dask-scheduler-<job id>.log in the worker log directory)")
-                if time.monotonic() > deadline:
-                    await self.job.close()
-                    raise RuntimeError(
-                        f"Dask scheduler job {self.job.job_id} not reachable after {timeout:.0f}s "
-                        f"(state {state}); job cancelled")
-                await asyncio.sleep(3)
-        self.address = self.contact_address = identity["address"]
-        self.external_address = address
-        if "dashboard" in (identity.get("services") or {}):
-            self.dashboard_port = dashboard_port
-        logger.info("Scheduler %s reachable at %s", self.address, address)
-        await super().start()
+            writer.write(data)
+            await writer.drain()
+    except OSError:
+        pass
+    finally:
+        writer.close()
 
-    async def close(self):
-        if self.job is not None:
-            await self.job.close()
-        await super().close()
+async def handle(reader, writer):
+    def reply(code):
+        writer.write(b"\x05" + bytes([code]) + b"\x00\x01\x00\x00\x00\x00\x00\x00")
+    try:
+        ver, n = await reader.readexactly(2)
+        await reader.readexactly(n)
+        if ver != 5:
+            return
+        writer.write(b"\x05\x00")
+        ver, cmd, _, atyp = await reader.readexactly(4)
+        if atyp == 1:
+            host = socket.inet_ntoa(await reader.readexactly(4))
+        elif atyp == 3:
+            host = (await reader.readexactly((await reader.readexactly(1))[0])).decode()
+        else:
+            reply(8)
+            return
+        port = struct.unpack(">H", await reader.readexactly(2))[0]
+        if cmd != 1:
+            reply(7)
+            return
+        if host == "rsdat-lease":
+            reply(0)
+            await writer.drain()
+            state["leases"] += 1
+            try:
+                while await reader.read(64):
+                    pass
+            finally:
+                state["leases"] -= 1
+                state["last"] = time.monotonic()
+            return
+        try:
+            allowed = ipaddress.ip_address(host) in net
+        except ValueError:
+            allowed = False
+        if not allowed:
+            reply(2)                        # not allowed: only the worker network
+            return
+        try:
+            up_reader, up_writer = await asyncio.wait_for(asyncio.open_connection(host, port), 15)
+        except (OSError, asyncio.TimeoutError):
+            reply(5)
+            return
+        reply(0)
+        await writer.drain()
+        await asyncio.gather(pipe(reader, up_writer), pipe(up_reader, writer))
+    except (asyncio.IncompleteReadError, OSError):
+        pass
+    finally:
+        writer.close()
 
+async def main():
+    old = os.umask(0o177)
+    await asyncio.start_unix_server(handle, path)
+    os.umask(old)
+    while True:
+        await asyncio.sleep(5)
+        if state["leases"] == 0 and time.monotonic() - state["last"] > idle:
+            print(f"rsdat: no lease from the workspace for {idle:.0f}s, stopping", flush=True)
+            return
 
-# Runs in the gateway job (with the workers' Python): holds the job alive while the workspace
-# process that submitted it keeps a "lease" connection open to it through the gateway. When
-# that process ends in any way (also a crash or kill -9), its connection closes; after
-# <idle> seconds without one, the listener exits and the job ends.
-_LEASE_LISTENER = """
-import select, socket, sys, time
-port, idle = int(sys.argv[1]), float(sys.argv[2])
-srv = socket.socket()
-srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-srv.bind(("127.0.0.1", port))
-srv.listen()
-conns, last = [], time.time()
-while True:
-    ready, _, _ = select.select([srv] + conns, [], [], 5)
-    for c in ready:
-        if c is srv:
-            conns.append(srv.accept()[0])
-        elif not c.recv(64):
-            conns.remove(c)
-            c.close()
-    if conns:
-        last = time.time()
-    elif time.time() - last > idle:
-        print(f"rsdat: no lease from the workspace for {idle:.0f}s, stopping", flush=True)
-        sys.exit(0)
+asyncio.run(main())
 """
 
 
 class RSDATGatewayJob(SLURMJob):
-    """Gateway job (rsdat.worker-route: gateway): opens a reverse dynamic SSH forward to this
-    workspace, so 127.0.0.1:<socks_port> here is a SOCKS proxy that connects from the job's node
-    to addresses in the worker network. Restarted when it drops; the job stops after
+    """Gateway job: a SOCKS proxy on the job's node (on a Unix socket), forwarded by ssh to the
+    Unix socket ``socket_path`` on this workspace. Connections from this process to the worker
+    network go through it. The tunnel is restarted when it drops; the job stops after
     rsdat.gateway.tunnel-give-up seconds without a tunnel, and after rsdat.gateway.idle-timeout
-    seconds without a lease connection from this workspace (on the node's 127.0.0.1:<lease_port>,
-    through the proxy)."""
+    seconds without a lease from this workspace (a connection through the proxy)."""
 
-    def __init__(self, socks_port, network, lease_port, worker_scheduler=None, security=None,
+    def __init__(self, socket_path, network, worker_scheduler=None, security=None,
                  worker_name="rsdat-gateway", **kwargs):
         cfg = dask.config.get("rsdat.gateway", default={}) or {}
         tunnel = dask.config.get("rsdat.tunnel", default={}) or {}
@@ -519,7 +402,7 @@ class RSDATGatewayJob(SLURMJob):
         python = dask.config.get(f"jobqueue.{self.config_name}.python")
         self._job_script_prologue = (list(self._job_script_prologue) + _private_dir_lines()
                                      + _tunnel_files(tunnel)
-                                     + _file_lines(f"{REMOTE_TLS_DIR}/lease.py", _LEASE_LISTENER))
+                                     + _file_lines(f"{REMOTE_TLS_DIR}/proxy.py", _GATEWAY_PROXY))
         # Optionally a Dask worker in the same job, on the job's cores and memory (on clusters
         # that charge whole node shares anyway): the worker command of a normal worker job, for
         # the cluster's scheduler on the workspace
@@ -534,29 +417,33 @@ class RSDATGatewayJob(SLURMJob):
                               memory=cfg.get("worker-memory") or cfg.get("memory", "1GiB"),
                               security=remote_security)
             worker = [helper._command_template + " &", "RSDAT_WORKER_PID=$!"]
-        # (no PermitRemoteOpen: it only takes whole hosts or "*", not networks; this process
-        # only sends connections to the worker network and the lease through the proxy)
         ssh, dest = _ssh(tunnel)
         give_up = int(cfg.get("tunnel-give-up", 600))
         idle = int(cfg.get("idle-timeout", 300))
+        q = shlex.quote
         self._command_template = "\n".join([
-            # the lease listener; the job ends when it does
-            f'{python} "$RSDAT_TLS_DIR/lease.py" {int(lease_port)} {idle} &',
-            "RSDAT_LEASE_PID=$!",
+            # the proxy (and lease); the job ends when it does
+            f'{python} "$RSDAT_TLS_DIR/proxy.py" "$RSDAT_TLS_DIR/proxy.sock" {idle} {q(str(network))} &',
+            "RSDAT_PROXY_PID=$!",
             "RSDAT_SSH_PID=",
             "RSDAT_WORKER_PID=",
             *worker,
-            'trap \'kill $RSDAT_SSH_PID $RSDAT_LEASE_PID $RSDAT_WORKER_PID 2>/dev/null; rm -rf "$RSDAT_TLS_DIR"\' EXIT',
-            # no destination after the port: OpenSSH's reverse dynamic forward (SOCKS)
-            f'fwd=(-R "127.0.0.1:{int(socks_port)}")',
-            f'echo "rsdat: gateway into {network} for {dest}, SOCKS on its 127.0.0.1:{int(socks_port)}"',
+            'trap \'kill $RSDAT_SSH_PID $RSDAT_PROXY_PID $RSDAT_WORKER_PID 2>/dev/null; rm -rf "$RSDAT_TLS_DIR"\' EXIT',
+            "for _ in $(seq 60); do",
+            '    [ -S "$RSDAT_TLS_DIR/proxy.sock" ] && break',
+            '    kill -0 $RSDAT_PROXY_PID 2>/dev/null || { echo "rsdat: the gateway proxy stopped" >&2; exit 1; }',
+            "    sleep 1",
+            "done",
+            # Unix socket on the workspace (in the user's private directory) -> the proxy here
+            f'fwd=(-R {q(socket_path)}:"$RSDAT_TLS_DIR/proxy.sock")',
+            f'echo "rsdat: gateway into {network} for {dest}, at {socket_path} there"',
             "RSDAT_TUNNEL_OK=$(date +%s)",
-            "while kill -0 $RSDAT_LEASE_PID 2>/dev/null; do",
+            "while kill -0 $RSDAT_PROXY_PID 2>/dev/null; do",
             "    RSDAT_SSH_START=$(date +%s)",
             "    " + ssh + " &",
             "    RSDAT_SSH_PID=$!",
-            "    wait -n $RSDAT_LEASE_PID $RSDAT_SSH_PID",
-            "    kill -0 $RSDAT_LEASE_PID 2>/dev/null || break",
+            "    wait -n $RSDAT_PROXY_PID $RSDAT_SSH_PID",
+            "    kill -0 $RSDAT_PROXY_PID 2>/dev/null || break",
             "    now=$(date +%s)",
             "    [ $((now - RSDAT_SSH_START)) -ge 60 ] && RSDAT_TUNNEL_OK=$now",
             f"    if [ $((now - RSDAT_TUNNEL_OK)) -ge {give_up} ]; then",
@@ -569,9 +456,9 @@ class RSDATGatewayJob(SLURMJob):
         ])
 
 
-# --- connections from this process to the workers, through the gateway's SOCKS proxy ---
+# --- connections from this process to the workers, through the gateway's proxy ---
 
-_ROUTES = {}            # ipaddress network -> SOCKS port on 127.0.0.1
+_ROUTES = {}            # ipaddress network -> path of the gateway's Unix socket
 
 
 _LOCAL_IPS = None
@@ -595,17 +482,26 @@ def _local_ips():
     return _LOCAL_IPS
 
 
-def _socks_port_for(host):
+def _socks_path_for(host):
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
         return None
     if ip.is_loopback or ip in _local_ips():
         return None
-    for net, port in _ROUTES.items():
+    for net, path in _ROUTES.items():
         if ip in net:
-            return port
+            return path
     return None
+
+
+def _socks5_request(host, port):
+    try:
+        address = b"\x01" + socket.inet_aton(host)
+    except OSError:
+        name = host.encode()
+        address = b"\x03" + bytes([len(name)]) + name
+    return b"\x05\x01\x00" + address + struct.pack(">H", port)
 
 
 async def _socks5_connect(stream, host, port):
@@ -613,7 +509,7 @@ async def _socks5_connect(stream, host, port):
     await stream.write(b"\x05\x01\x00")
     if await stream.read_bytes(2) != b"\x05\x00":
         raise StreamClosedError(real_error=OSError("SOCKS proxy refused the greeting"))
-    await stream.write(b"\x05\x01\x00\x01" + socket.inet_aton(host) + struct.pack(">H", port))
+    await stream.write(_socks5_request(host, port))
     ver, rep, _, atyp = await stream.read_bytes(4)
     if rep != 0:
         raise StreamClosedError(real_error=ConnectionRefusedError(
@@ -627,19 +523,30 @@ async def _socks5_connect(stream, host, port):
         await stream.read_bytes(n + 2)
 
 
+async def _unix_stream(path, max_buffer_size=None):
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    stream = IOStream(sock, max_buffer_size=max_buffer_size)
+    try:
+        await stream.connect(path)
+    except BaseException:
+        stream.close()
+        raise
+    return stream
+
+
 class _GatewayTCPClient(TCPClient):
     """tornado TCPClient for distributed's tcp:// and tls:// connectors: addresses in a routed
-    network go through the SOCKS proxy (TLS on top, end to end), the rest directly."""
+    network go through the gateway's proxy on its Unix socket (TLS on top, end to end), the rest
+    directly."""
 
     async def connect(self, host, port, af=socket.AF_UNSPEC, ssl_options=None,
                       max_buffer_size=None, source_ip=None, source_port=None, timeout=None):
-        socks = _socks_port_for(host)
-        if socks is None:
+        path = _socks_path_for(host)
+        if path is None:
             return await super().connect(host, port, af=af, ssl_options=ssl_options,
                                          max_buffer_size=max_buffer_size, source_ip=source_ip,
                                          source_port=source_port, timeout=timeout)
-        stream = await super().connect("127.0.0.1", socks, max_buffer_size=max_buffer_size,
-                                       timeout=timeout)
+        stream = await _unix_stream(path, max_buffer_size=max_buffer_size)
         try:
             await _socks5_connect(stream, host, int(port))
         except BaseException:
@@ -650,15 +557,38 @@ class _GatewayTCPClient(TCPClient):
         return stream
 
 
+def _is_unix(comm):
+    sock = getattr(comm, "socket", None)
+    return sock is not None and sock.family == socket.AF_UNIX
+
+
+_orig_set_tcp_timeout = _tcp.set_tcp_timeout
+_orig_get_stream_address = _tcp.get_stream_address
+
+
+def _set_tcp_timeout(comm):
+    # TCP keepalive doesn't apply to the Unix socket (ssh has its own keepalive)
+    if not _is_unix(comm):
+        _orig_set_tcp_timeout(comm)
+
+
+def _get_stream_address(comm):
+    if not comm.closed() and _is_unix(comm):
+        return "127.0.0.1:0"            # through the gateway: no local TCP address
+    return _orig_get_stream_address(comm)
+
+
 def _install_gateway_client():
     if not isinstance(_tcp.BaseTCPConnector.client, _GatewayTCPClient):
         _tcp.BaseTCPConnector.client = _GatewayTCPClient(resolver=_tcp._DefaultLoopResolver())
+        _tcp.set_tcp_timeout = _set_tcp_timeout
+        _tcp.get_stream_address = _get_stream_address
 
 
-async def _socks_ok(port, timeout=5):
-    """Is the gateway's SOCKS proxy answering on 127.0.0.1:port?"""
+async def _socks_ok(path, timeout=5):
+    """Is the gateway's proxy answering on its Unix socket?"""
     try:
-        reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), timeout)
+        reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(path), timeout)
     except (OSError, asyncio.TimeoutError):
         return False
     try:
@@ -671,23 +601,20 @@ async def _socks_ok(port, timeout=5):
         writer.close()
 
 
-def _open_lease(socks_port, lease_port, timeout=10):
-    """Blocking: open the lease connection to the gateway job (its 127.0.0.1:lease_port,
-    through the SOCKS proxy). None if it can't be opened (yet)."""
+def _open_lease(path, timeout=10):
+    """Blocking: open the lease to the gateway job (a CONNECT to "rsdat-lease" through its
+    proxy). None if it can't be opened (yet)."""
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
     try:
-        sock = socket.create_connection(("127.0.0.1", socks_port), timeout=timeout)
-    except OSError:
-        return None
-    try:
+        sock.connect(path)
         sock.sendall(b"\x05\x01\x00")
         if sock.recv(2) != b"\x05\x00":
             raise OSError("SOCKS greeting refused")
-        sock.sendall(b"\x05\x01\x00\x01" + socket.inet_aton("127.0.0.1")
-                     + struct.pack(">H", lease_port))
+        sock.sendall(_socks5_request("rsdat-lease", 0))
         reply = sock.recv(10)
         if len(reply) < 2 or reply[1] != 0:
-            raise OSError("lease listener not reachable")
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            raise OSError("lease refused")
         sock.setblocking(False)
         return sock
     except OSError:
@@ -707,6 +634,27 @@ def _lease_alive(sock):
     return True
 
 
+def _socket_dir():
+    """The user's private directory for the gateways' sockets (created with mode 700)."""
+    path = os.path.expanduser(dask.config.get("rsdat.gateway.socket-dir",
+                                              default="~/.cache/rsdat/gateway"))
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    os.chmod(path, 0o700)
+    return path
+
+
+def _new_socket_path():
+    return os.path.join(_socket_dir(), f"gw-{os.getpid()}-{secrets.token_hex(4)}.sock")
+
+
+def _remove_socket(path):
+    if path:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
 class _Gateway:
     """The gateway job of this process, shared by its clusters: submitted with the first
     cluster, resubmitted when it ends while clusters use it, cancelled with the last one."""
@@ -715,11 +663,10 @@ class _Gateway:
         self._mutex = threading.Lock()
         self.users = 0
         self.job = None
-        self.port = None
+        self.path = None
         self.network = None
         self._starting = False
         self._checking = False
-        self.lease_port = None
         self._lease = None
         self._retirers = []           # per cluster: retire a worker by name (before a renewal)
         atexit.register(self._cancel_at_exit)
@@ -754,43 +701,44 @@ class _Gateway:
     async def _start(self, network):
         _install_gateway_client()
         self.network = ipaddress.ip_network(network, strict=False)
-        self.port = self.port or _free_local_port()
-        # a port for the lease listener on the job's node (random; collisions there are unlikely)
-        self.lease_port = self.lease_port or _free_local_port()
-        job, deadline = await self._launch(network, self.port, self.lease_port)
-        self.job = job
-        _ROUTES[self.network] = self.port
+        path = _new_socket_path()
+        job, deadline = await self._launch(network, path)
+        _remove_socket(self.path)
+        self.job, self.path = job, path
+        _ROUTES[self.network] = path
         await self._renew_lease(deadline)
-        logger.info("Gateway job %s: connections to %s go through 127.0.0.1:%s",
-                    job.job_id, self.network, self.port)
+        logger.info("Gateway job %s: connections to %s go through %s", job.job_id, self.network, path)
 
-    async def _launch(self, network, port, lease_port):
-        """Submit a gateway job and wait until its SOCKS proxy answers on 127.0.0.1:port."""
+    async def _launch(self, network, path):
+        """Submit a gateway job and wait until its proxy answers on the Unix socket path."""
         cfg = dask.config.get("rsdat.gateway", default={}) or {}
         worker_scheduler, security = getattr(self, "_worker", (None, None))
         self._generation = getattr(self, "_generation", 0) + 1
         # each gateway's worker needs its own name: during a renewal two are connected
-        job = RSDATGatewayJob(port, network, lease_port, worker_scheduler=worker_scheduler,
+        job = RSDATGatewayJob(path, network, worker_scheduler=worker_scheduler,
                               security=security, worker_name=f"rsdat-gateway-{self._generation}")
         job.rsdat_worker_name = f"rsdat-gateway-{self._generation}" if worker_scheduler else None
         await _submit(job)
         timeout = float(cfg.get("start-timeout", 900))
         deadline = time.monotonic() + timeout
-        logger.info("Waiting for gateway job %s (SOCKS on 127.0.0.1:%s)", job.job_id, port)
+        logger.info("Waiting for gateway job %s (at %s)", job.job_id, path)
         unknown_since = None
-        while not await _socks_ok(port):
+        while not await _socks_ok(path):
             state = await _job_state(job)
             unknown_since = (unknown_since or time.monotonic()) if state == "UNKNOWN" else None
             if unknown_since and time.monotonic() - unknown_since > SLURM_UNKNOWN_LIMIT:
                 await job.close()
+                _remove_socket(path)
                 raise RuntimeError(_slurm_hint(
                     f"squeue failed for {SLURM_UNKNOWN_LIMIT} s while waiting for gateway job {job.job_id}"))
             if state not in _ALIVE:
+                _remove_socket(path)
                 raise RuntimeError(
                     f"Dask gateway job {job.job_id} ended ({state}) before its tunnel opened; "
                     "see dask-gateway-<job id>.log in the worker log directory on the cluster")
             if time.monotonic() > deadline:
                 await job.close()
+                _remove_socket(path)
                 raise RuntimeError(f"Dask gateway job {job.job_id} not reachable after "
                                    f"{timeout:.0f}s (state {state}); job cancelled")
             await asyncio.sleep(3)
@@ -798,7 +746,7 @@ class _Gateway:
 
     async def _renew_before_walltime(self):
         """Replace the gateway job before its walltime, without a gap: start a new one on a new
-        port, switch the connections to the workers over once its tunnel works, retire the old
+        socket, switch the connections to the workers over once its tunnel works, retire the old
         gateway's worker (its data moves to other workers) and cancel the old job."""
         cfg = dask.config.get("rsdat.gateway", default={}) or {}
         start, end = await _job_times(self.job)
@@ -809,23 +757,22 @@ class _Gateway:
         before = min(float(cfg.get("renew-before", 1800)), (end - start) / 4)
         if time.time() < end - before:
             return
-        old_job, old_lease = self.job, self._lease
+        old_job, old_lease, old_path = self.job, self._lease, self.path
         logger.info("Gateway job %s ends at %s: starting its replacement", old_job.job_id,
                     time.strftime("%H:%M", time.localtime(end)))
-        port, lease_port = _free_local_port(), _free_local_port()
+        path = _new_socket_path()
         try:
-            job, deadline = await self._launch(str(self.network), port, lease_port)
+            job, deadline = await self._launch(str(self.network), path)
         except Exception:
             logger.exception("Could not start a replacement for gateway job %s; trying again "
                              "at the next check", old_job.job_id)
             return
         # new connections to the workers go through the new tunnel; open ones stay on the old
         # tunnel until it closes, then distributed reconnects through the new one
-        self.job, self.port, self.lease_port, self._lease = job, port, lease_port, None
-        _ROUTES[self.network] = port
+        self.job, self.path, self._lease = job, path, None
+        _ROUTES[self.network] = path
         await self._renew_lease(deadline)
-        logger.info("Gateway job %s replaced by %s (SOCKS on 127.0.0.1:%s)",
-                    old_job.job_id, job.job_id, port)
+        logger.info("Gateway job %s replaced by %s (at %s)", old_job.job_id, job.job_id, path)
         name = getattr(old_job, "rsdat_worker_name", None)
         # retire the old gateway's worker: Dask moves its data to other workers first. If that
         # can't be done (e.g. no other worker has room), try again until shortly before the
@@ -843,9 +790,10 @@ class _Gateway:
         if old_lease is not None:
             old_lease.close()
         await old_job.close()
+        _remove_socket(old_path)
 
     async def _renew_lease(self, deadline=None):
-        """(Re)open the lease connection; the job ends without one (rsdat.gateway.idle-timeout)."""
+        """(Re)open the lease; the job ends without one (rsdat.gateway.idle-timeout)."""
         if _lease_alive(self._lease):
             return
         if self._lease is not None:
@@ -854,7 +802,7 @@ class _Gateway:
         deadline = deadline or time.monotonic() + 60
         while self._lease is None and time.monotonic() < deadline:
             self._lease = await asyncio.get_running_loop().run_in_executor(
-                None, _open_lease, self.port, self.lease_port)
+                None, _open_lease, self.path)
             if self._lease is None:
                 await asyncio.sleep(2)
         if self._lease is None:
@@ -865,6 +813,7 @@ class _Gateway:
         """At interpreter exit (JupyterLab or a kernel stopping without closing its clusters):
         cancel the gateway job now rather than after its idle timeout."""
         job = self.job
+        _remove_socket(self.path)
         if job is None or not job.job_id:
             return
         try:
@@ -879,7 +828,7 @@ class _Gateway:
                 return
             self._checking = True
         try:
-            if await _socks_ok(self.port):
+            if await _socks_ok(self.path):
                 await self._renew_lease()
                 await self._renew_before_walltime()
                 return
@@ -906,14 +855,17 @@ class _Gateway:
                 self._retirers.remove(retire)
             last = self.users == 0
             job = self.job if last else None
+            path = self.path if last else None
             if last:
                 self.job = None
+                self.path = None
                 _ROUTES.pop(self.network, None)
                 if self._lease is not None:
                     self._lease.close()
                     self._lease = None
         if job is not None:
             await job.close()
+        _remove_socket(path)
 
 
 _GATEWAY = _Gateway()
@@ -926,19 +878,16 @@ class RSDATSLURMCluster(SLURMCluster):
         if security is None and dask.config.get("distributed.comm.require-encryption", default=False):
             # the workspace's certificates from the dask config (distributed.comm.tls.*)
             security = Security()
-        if scheduler_on_cluster():
-            kwargs.setdefault("scheduler_cls", RSDATRemoteScheduler)
-        self._gateway_network = (dask.config.get("rsdat.gateway.network", default=None)
-                                 if uses_gateway() else None)
-        if uses_gateway() and not self._gateway_network:
-            raise ValueError("rsdat.worker-route is 'gateway' but rsdat.gateway.network is not set")
+        self._gateway_network = dask.config.get("rsdat.gateway.network", default=None)
+        if not self._gateway_network:
+            raise ValueError("rsdat.gateway.network (the workers' network) is not set")
         self._gateway_acquired = False
         super().__init__(*args, security=security, **kwargs)
 
     async def _start(self):
-        # every set-up submits jobs through the Slurm REST API: check it first
+        # jobs are submitted through the Slurm REST API: check it first
         await _slurm_preflight()
-        if self._gateway_network and not self._gateway_acquired:
+        if not self._gateway_acquired:
             # the scheduler (in this process) reaches the workers through the gateway job
             worker_scheduler = None
             if dask.config.get("rsdat.gateway.worker", default=False):
@@ -978,11 +927,3 @@ class RSDATSLURMCluster(SLURMCluster):
         # dask-jobqueue would dump in-memory credentials to a shared directory and pass paths;
         # RSDATSLURMJob ships the certificates in the job script instead.
         return security
-
-    @property
-    def dashboard_link(self):
-        # scheduler on the cluster: the dashboard is behind the tunnel on this workspace
-        port = getattr(self.scheduler, "dashboard_port", None)
-        if port:
-            return format_dashboard_link("127.0.0.1", port)
-        return super().dashboard_link

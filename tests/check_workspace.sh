@@ -1,18 +1,62 @@
 #!/bin/bash
 # Checks on a workspace after rsdat.yml ran (run as root on the workspace).
-# Uses nginx on localhost:80 (mock SRC-Nginx in tests) and a reachable Slurm REST API.
+# Uses nginx on localhost:80 (mock SRC-Nginx in tests: X-Test-User is the SRAM user) and a
+# reachable Slurm REST API. testuser is also the Slurm user; otheruser only logs in.
 set -uo pipefail
-RSDAT_USER="${RSDAT_USER:-rsdat}"
+TESTUSER="${TESTUSER:-testuser}"
+OTHERUSER="${OTHERUSER:-otheruser}"
 VENV="${VENV:-/opt/rsdat/venv}"
+HUB=http://localhost/jupyter
 fail=0
 check() { local name="$1"; shift; if "$@" >/tmp/check.out 2>&1; then echo "PASS $name"; else echo "FAIL $name"; sed 's/^/    /' /tmp/check.out | tail -20; fail=1; fi; }
-as_user() { sudo -u "$RSDAT_USER" -i bash -lc "$*"; }
+# a command as a user, in a systemd unit like the one the hub starts their JupyterLab in
+run_as() {
+    local u="$1"; shift
+    systemd-run --quiet --pipe --wait --collect --uid="$u" --gid="$u" \
+        -p SupplementaryGroups=rsdat -p EnvironmentFile=-/etc/rsdat/prefect-client.env \
+        -p WorkingDirectory="/home/$u" -E HOME="/home/$u" -E USER="$u" \
+        -E JUPYTERHUB_SERVICE_PREFIX="/jupyter/user/$u/" \
+        -E PATH="/opt/rsdat/slurm-bin:$VENV/bin:/usr/local/bin:/usr/bin:/bin" \
+        bash -lc "$*" </dev/null
+}
+as_user() { run_as "$TESTUSER" "$@"; }
 
 wait_http() { for _ in $(seq 60); do curl -fs -o /dev/null "$1" && return 0; sleep 2; done; return 1; }
+# log in through nginx as SRAM user $1 (cookies in /tmp/jar-$1)
+web() { local u="$1"; shift; curl -s -b "/tmp/jar-$u" -c "/tmp/jar-$u" -H "X-Test-User: $u" "$@"; }
+# log in and start the user's JupyterLab, wait until it answers through nginx
+start_server() {
+    local u="$1"; rm -f "/tmp/jar-$u"
+    web "$u" -L -o /dev/null "$HUB/hub/login?next=/jupyter/hub/spawn"
+    for _ in $(seq 60); do
+        web "$u" -L "$HUB/user/$u/lab" | grep -q '"baseUrl": *"/jupyter/user/'"$u"'/"' && return 0
+        sleep 2
+    done
+    return 1
+}
+code() { curl -s -o /dev/null -w "%{http_code}" "$@"; }
 
-check "services active" systemctl is-active rsdat-jupyterlab rsdat-prefect nginx
-check "JupyterLab via nginx (/jupyter/api/status)" wait_http http://localhost/jupyter/api/status
-check "JupyterLab UI page" bash -c 'curl -fsL http://localhost/jupyter/lab | grep -q "JupyterLab"'
+check "services active" systemctl is-active rsdat-jupyterhub rsdat-tunnel-sshd rsdat-prefect nginx
+check "JupyterHub via nginx" wait_http "$HUB/hub/api"
+check "Login without nginx's secret (straight to the hub's proxy) is refused" bash -c '[ "$(curl -s -o /dev/null -w "%{http_code}" -H "REMOTE_USER: '"$TESTUSER"'" http://127.0.0.1:8888/jupyter/hub/login)" = 403 ]'
+check "SRAM user without an account here can't log in" bash -c '[ "$(curl -s -o /dev/null -w "%{http_code}" -H "X-Test-User: nosuchuser" '"$HUB"'/hub/login)" = 403 ]'
+check "root and the service account can't log in" bash -c 'for u in root rsdat; do [ "$(curl -s -o /dev/null -w "%{http_code}" -H "X-Test-User: $u" '"$HUB"'/hub/login)" = 403 ] || exit 1; done'
+check "$TESTUSER logs in and gets their own JupyterLab" start_server "$TESTUSER"
+check "$OTHERUSER logs in and gets their own JupyterLab" start_server "$OTHERUSER"
+check "Each JupyterLab runs as its user" bash -c 'for u in '"$TESTUSER $OTHERUSER"'; do [ "$(systemctl show -p User --value rsdat-jupyter-$u)" = "$u" ] && systemctl is-active -q rsdat-jupyter-$u || exit 1; done'
+check "Their own scheduler ports, in their Dask settings" bash -c '
+    a=$(grep -oP "port: \K[0-9]+" /home/'"$TESTUSER"'/.config/dask/rsdat-user.yaml); b=$(grep -oP "port: \K[0-9]+" /home/'"$OTHERUSER"'/.config/dask/rsdat-user.yaml)
+    echo "$a $b"; [ -n "$a" ] && [ -n "$b" ] && [ "$a" != "$b" ] && [ "$a" -ge 8786 ] && [ "$b" -le 8835 ]'
+check "Own TLS certificate and tunnel key per user (mode 600, different CAs)" bash -c '
+    for u in '"$TESTUSER $OTHERUSER"'; do
+        for f in dask-tls/ca.pem dask-tls/dask.key dask-tunnel/id_ed25519 dask-tunnel/authorized_keys; do
+            [ "$(stat -c "%U %a" /home/$u/.config/rsdat/$f)" = "$u 600" ] || { echo "$u $f: $(stat -c "%U %a" /home/$u/.config/rsdat/$f)"; exit 1; }
+        done
+    done
+    ! cmp -s /home/'"$TESTUSER"'/.config/rsdat/dask-tls/ca.pem /home/'"$OTHERUSER"'/.config/rsdat/dask-tls/ca.pem'
+check "A request nginx sends for another SRAM user is refused by the user's server" bash -c '
+    [ "$(curl -s -o /dev/null -w "%{http_code}" -b /tmp/jar-'"$TESTUSER"' -H "X-Test-User: '"$OTHERUSER"'" '"$HUB"'/user/'"$TESTUSER"'/api/status)" = 403 ]
+    [ "$(curl -s -o /dev/null -w "%{http_code}" -b /tmp/jar-'"$TESTUSER"' -H "X-Test-User: '"$TESTUSER"'" '"$HUB"'/user/'"$TESTUSER"'/api/status)" = 200 ]'
 check "Dask and git lab extensions installed" bash -c "$VENV/bin/jupyter labextension list 2>&1 | grep -q dask-labextension && $VENV/bin/jupyter labextension list 2>&1 | grep -q '@jupyterlab/git'"
 check "jupyter-server-proxy enabled" bash -c "$VENV/bin/jupyter server extension list 2>&1 | grep -q 'jupyter_server_proxy.*enabled'"
 check "Prefect API via nginx (/prefect/api/health)" bash -c 'wait_http() { for _ in $(seq 90); do curl -fs "$1" | grep -q true && return 0; sleep 2; done; return 1; }; wait_http http://localhost/prefect/api/health'
@@ -34,13 +78,12 @@ assert hello() == 42
 print("flow ran against", __import__("prefect").settings.PREFECT_API_URL.value())
 PY
 chmod 644 /tmp/prefect_check.py
-PREFECT_ENV="set -a; . /etc/rsdat/prefect-client.env; set +a"
 check "Prefect machine API (/prefect/machine-api/) refuses requests without the password" bash -c '[ "$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "Content-Type: application/json" -d "{}" http://localhost/prefect/machine-api/flows/filter)" = 401 ]'
 check "Prefect machine API accepts the password" bash -c '. /etc/rsdat/prefect-client.env; [ "$(curl -s -o /dev/null -w "%{http_code}" -u "$PREFECT_API_AUTH_STRING" -X POST -H "Content-Type: application/json" -d "{}" http://localhost/prefect/machine-api/flows/filter)" = 200 ]'
 check "Prefect API for the browser (/prefect/api/): after the SRAM login without the password (nginx adds it)" bash -c '[ "$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "Content-Type: application/json" -d "{}" http://localhost/prefect/api/flows/filter)" = 200 ]'
 check "Prefect UI doesn't ask for the password behind the SRAM login" bash -c 'curl -fs http://localhost/prefect/ui-settings | tee /dev/stderr | grep -q "\"auth\":null" && curl -fs http://127.0.0.1:4200/prefect/ui-settings | grep -q "\"auth\":\"BASIC\""'
-check "Prefect flow runs against the server (JupyterLab environment)" as_user "$PREFECT_ENV; $VENV/bin/python /tmp/prefect_check.py"
-check "Start-here notebook in the home directory, opened on /jupyter/" bash -c 'test -s /home/rsdat/RS-DAT-start-here.ipynb && curl -s -o /dev/null -w "%{redirect_url}" http://localhost/jupyter/ | grep -q "lab/tree/RS-DAT-start-here.ipynb"'
+check "Prefect flow runs against the server (JupyterLab environment)" as_user "python /tmp/prefect_check.py"
+check "Start-here notebook in the user's home, opened on login" bash -c 'test -s /home/'"$TESTUSER"'/RS-DAT-start-here.ipynb && [ "$(stat -c %U /home/'"$TESTUSER"'/RS-DAT-start-here.ipynb)" = '"$TESTUSER"' ] && grep -q "lab/tree/RS-DAT-start-here.ipynb" /etc/rsdat/jupyterhub/jupyterhub_config.py'
 check "New terminals show the Slurm token's state" as_user 'script -qc "bash -li -c exit" /dev/null | grep -q "Slurm token for testuser, valid until"'
 check "Workspace token's user in slurm.env" grep -qx "SLURM_USER=testuser" /etc/rsdat/slurm.env
 check "Slurm commands on PATH" as_user 'test "$(command -v sbatch)" = /opt/rsdat/slurm-bin/sbatch && squeue >/dev/null'
@@ -61,8 +104,8 @@ import ipaddress, os, urllib.request
 from rsdat_dask import RSDATSLURMCluster
 from distributed import Client
 
-on_cluster = os.environ.get("RSDAT_EXPECT_SCHEDULER") == "cluster"
 net = os.environ.get("RSDAT_EXPECT_WORKER_NET")
+port = os.environ["RSDAT_EXPECT_PORT"]
 
 def in_net(addr):
     host, port = addr.removeprefix("tls://").rsplit(":", 1)
@@ -75,19 +118,10 @@ print("\n".join(l for l in script.splitlines() if "PRIVATE KEY" not in l))
 print("scheduler:", cluster.scheduler_address)
 assert cluster.scheduler_address.startswith("tls://"), "TLS should be on by default"
 assert script.count("-----BEGIN") == 3, "certificates should be in the job script"
-if on_cluster:
-    # scheduler job on the cluster: this workspace reaches it through the tunnel on 127.0.0.1,
-    # the workers at its address in the cluster
-    assert cluster.scheduler_address.startswith("tls://127.0.0.1:"), cluster.scheduler_address
-    contact = cluster.scheduler.contact_address
-    print("scheduler in the cluster:", contact)
-    if net:
-        in_net(contact)
-    assert contact in script, "workers don't get the scheduler's address in the cluster"
-else:
-    contact = os.environ.get("RSDAT_EXPECT_CONTACT_HOST")
-    if contact:
-        assert f"tls://{contact}:8786" in script, "workers don't get the contact host"
+assert cluster.scheduler_address.endswith(f":{port}"), "not the user's own scheduler port"
+contact = os.environ.get("RSDAT_EXPECT_CONTACT_HOST")
+if contact:
+    assert f"tls://{contact}:{port}" in script, "workers don't get the contact host"
 cluster.scale(jobs=2)
 with Client(cluster) as client:
     client.wait_for_workers(2, timeout=240)
@@ -101,19 +135,19 @@ with Client(cluster) as client:
             port = in_net(addr)
             assert 40000 <= port <= 40099, f"worker port {port} outside 40000:40099"
             assert info["nanny"].rsplit(":", 1)[1].startswith("401"), info["nanny"]
-    if not on_cluster and os.environ.get("RSDAT_EXPECT_ROUTE") == "gateway":
-        names = [info["name"] for info in workers.values()]
-        assert any(n.startswith("rsdat-gateway") for n in names), f"no worker in the gateway job: {names}"
+    names = [info["name"] for info in workers.values()]
+    assert any(n.startswith("rsdat-gateway") for n in names), f"no worker in the gateway job: {names}"
+    # the gateway's socket: in the user's private directory, only theirs
+    from rsdat_dask import _GATEWAY
+    st = os.stat(_GATEWAY.path)
+    assert st.st_uid == os.getuid() and (st.st_mode & 0o777) == 0o600, oct(st.st_mode)
+    assert (os.stat(os.path.dirname(_GATEWAY.path)).st_mode & 0o777) == 0o700
     # the scheduler can reach the nannies (restart) and results reach this notebook
     client.restart()
     client.wait_for_workers(2, timeout=120)
     assert client.submit(lambda: 7).result(timeout=60) == 7
     print("dashboard:", cluster.dashboard_link)
-    if on_cluster:
-        port = cluster.scheduler.dashboard_port
-        assert port and f"/proxy/{port}/" in cluster.dashboard_link, cluster.dashboard_link
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/status", timeout=20) as r:
-            assert r.status == 200, r.status
+    assert cluster.dashboard_link.startswith(f"/jupyter/user/{os.environ['USER']}/proxy/"), cluster.dashboard_link
     # a client that only knows the address (the Dask sidebar's snippet) uses the TLS config
     with Client(cluster.scheduler_address, timeout=20) as c2:
         assert c2.submit(lambda: 42).result(timeout=60) == 42
@@ -127,7 +161,8 @@ cluster.close()
 print("OK")
 PY
 chmod 644 /tmp/dask_check.py
-check "RSDATSLURMCluster with workspace defaults (scheduler on the ${RSDAT_EXPECT_SCHEDULER:-workspace}$([ "${RSDAT_EXPECT_SCHEDULER:-workspace}" = workspace ] && echo ", route ${RSDAT_EXPECT_ROUTE:-direct}"), 2 workers, worker network, restart, dashboard)" as_user "export PATH=/opt/rsdat/slurm-bin:$VENV/bin:\$PATH RSDAT_EXPECT_WORKER_NET=${RSDAT_EXPECT_WORKER_NET:-} RSDAT_EXPECT_CONTACT_HOST=${RSDAT_EXPECT_CONTACT_HOST:-} RSDAT_EXPECT_SCHEDULER=${RSDAT_EXPECT_SCHEDULER:-}; cd ~ && timeout 420 python /tmp/dask_check.py"
+TESTPORT=$(grep -oP "port: \K[0-9]+" /home/$TESTUSER/.config/dask/rsdat-user.yaml)
+check "RSDATSLURMCluster with the defaults (user's own port, gateway, 2 workers, worker network, restart, dashboard)" as_user "export RSDAT_EXPECT_WORKER_NET=${RSDAT_EXPECT_WORKER_NET:-} RSDAT_EXPECT_CONTACT_HOST=${RSDAT_EXPECT_CONTACT_HOST:-} RSDAT_EXPECT_PORT=$TESTPORT; timeout 420 python /tmp/dask_check.py"
 check "Dask jobs (workers, scheduler/gateway) cancelled after close" as_user 'sleep 5; ! squeue | grep -q " R .*dask-\| PD .*dask-"'
 
 # Prefect tasks on the Dask workers on Slurm (prefect_dask.DaskTaskRunner): they report to
@@ -169,7 +204,7 @@ cluster.close()
 print("OK")
 PY
 chmod 644 /tmp/prefect_dask_check.py
-check "Prefect flow with DaskTaskRunner: tasks on the Slurm workers, states on the server" as_user "export PATH=/opt/rsdat/slurm-bin:$VENV/bin:\$PATH; $PREFECT_ENV; cd ~ && timeout 600 python /tmp/prefect_dask_check.py"
+check "Prefect flow with DaskTaskRunner: tasks on the Slurm workers, states on the server" as_user "timeout 600 python /tmp/prefect_dask_check.py"
 
 # A wrong Slurm REST API URL: creating a cluster fails quickly with a message naming the API
 cat > /tmp/wrong_url_check.sh <<'SH'
@@ -184,12 +219,11 @@ echo "$out" | tail -3
 echo "$out" | grep -q "Slurm REST API at http://127.0.0.1:9" && [ $(( $(date +%s) - start )) -lt 150 ]
 SH
 chmod 644 /tmp/wrong_url_check.sh
-check "Wrong Slurm REST API URL: a new cluster fails quickly with a clear message" as_user "export PATH=/opt/rsdat/slurm-bin:$VENV/bin:\$PATH; cd ~ && bash /tmp/wrong_url_check.sh"
+check "Wrong Slurm REST API URL: a new cluster fails quickly with a clear message" as_user "bash /tmp/wrong_url_check.sh"
 
 # Gateway renewal: a gateway job with a 4-minute walltime is replaced a minute before it ends
 # (a quarter of its walltime), while the cluster keeps working: results keep coming back and
 # data on the old gateway's worker survives
-if [ "${RSDAT_EXPECT_SCHEDULER:-workspace}" = workspace ] && [ "${RSDAT_EXPECT_ROUTE:-direct}" = gateway ]; then
 cat > /tmp/gateway_renew.py <<'PY'
 import asyncio, time
 from distributed import Client
@@ -227,11 +261,9 @@ cluster.close()
 print("OK", state, names)
 PY
 chmod 644 /tmp/gateway_renew.py
-check "Gateway job replaced before its walltime without a gap" as_user "export PATH=/opt/rsdat/slurm-bin:$VENV/bin:\$PATH DASK_RSDAT__GATEWAY__WALLTIME=00:04:00; cd ~ && timeout 600 python /tmp/gateway_renew.py"
-fi
+check "Gateway job replaced before its walltime without a gap" as_user "export DASK_RSDAT__GATEWAY__WALLTIME=00:04:00; timeout 600 python /tmp/gateway_renew.py"
 
 # Gateway: a process that ends without closing its cluster doesn't leave the gateway job behind
-if [ "${RSDAT_EXPECT_SCHEDULER:-workspace}" = workspace ] && [ "${RSDAT_EXPECT_ROUTE:-direct}" = gateway ]; then
 cat > /tmp/gateway_orphan.py <<'PY'
 import os, sys, time
 from rsdat_dask import RSDATSLURMCluster, _GATEWAY
@@ -253,17 +285,58 @@ id=$(tail -1 /tmp/orphan.out); kill -9 $pid
 echo "kill -9: gateway job $id"; gone "$id" $(( (RSDAT_GATEWAY_IDLE + 60) / 2 )) || { echo "gateway $id still there after kill -9"; exit 1; }
 SH
 chmod 644 /tmp/gateway_orphan.py /tmp/gateway_orphan.sh
-check "Gateway job ends when its process exits or is killed without closing the cluster" as_user "export PATH=/opt/rsdat/slurm-bin:$VENV/bin:\$PATH RSDAT_GATEWAY_IDLE=${RSDAT_GATEWAY_IDLE:-300}; cd ~ && timeout 600 bash /tmp/gateway_orphan.sh"
-fi
+check "Gateway job ends when its process exits or is killed without closing the cluster" as_user "export RSDAT_GATEWAY_IDLE=${RSDAT_GATEWAY_IDLE:-300}; timeout 600 bash /tmp/gateway_orphan.sh"
 
-# Dask extension: create a cluster through the JupyterLab extension API (the "New" button)
+# otheruser can't reach testuser's Dask: not their gateway socket, not their scheduler (other CA)
+cat > /tmp/iso_hold.py <<'PY'
+import json, os, time
+from rsdat_dask import RSDATSLURMCluster, _GATEWAY
+cluster = RSDATSLURMCluster()
+with open("/tmp/rsdat-iso.json.tmp", "w") as f:
+    json.dump({"socket": _GATEWAY.path, "scheduler": cluster.scheduler_address}, f)
+os.chmod("/tmp/rsdat-iso.json.tmp", 0o644)
+os.replace("/tmp/rsdat-iso.json.tmp", "/tmp/rsdat-iso.json")
+for _ in range(300):
+    if os.path.exists("/tmp/rsdat-iso.done"):
+        break
+    time.sleep(1)
+cluster.close()
+PY
+cat > /tmp/iso_try.py <<'PY'
+import json, socket
+from distributed import Client
+info = json.load(open("/tmp/rsdat-iso.json"))
+s = socket.socket(socket.AF_UNIX)
+try:
+    s.connect(info["socket"])
+    raise SystemExit(f"could connect to {info['socket']}")
+except PermissionError:
+    print("gateway socket: permission denied")
+try:
+    Client(info["scheduler"], timeout=10)       # with this user's own certificate
+    raise SystemExit("connected to the other user's scheduler")
+except (OSError, TimeoutError) as e:
+    print("scheduler:", type(e).__name__)
+PY
+chmod 644 /tmp/iso_hold.py /tmp/iso_try.py
+rm -f /tmp/rsdat-iso.json /tmp/rsdat-iso.done
+as_user "timeout 400 python /tmp/iso_hold.py" > /tmp/iso_hold.out 2>&1 &
+iso_pid=$!
+for _ in $(seq 150); do [ -s /tmp/rsdat-iso.json ] && break; sleep 2; done
+check "$OTHERUSER can't use $TESTUSER's gateway socket or connect to their scheduler" run_as "$OTHERUSER" "timeout 60 python /tmp/iso_try.py"
+touch /tmp/rsdat-iso.done; wait $iso_pid || { echo "    (holding the cluster failed:)"; tail -5 /tmp/iso_hold.out | sed 's/^/    /'; }
+
+# Dask extension: create a cluster through the JupyterLab extension API (the "New" button),
+# in testuser's server through nginx
 cat > /tmp/labext_check.sh <<'SH'
 set -e
-api=http://localhost/jupyter/dask/clusters
-curl -fs -c /tmp/jar -o /dev/null http://localhost/jupyter/lab
-xsrf=$(awk '$6 == "_xsrf" {print $7}' /tmp/jar)
-req() { curl -fs -b /tmp/jar -H "X-XSRFToken: $xsrf" "$@"; }
-# "New" button: create a cluster with the configured factory (SLURMCluster)
+u=$1
+web() { curl -fs -b /tmp/jar-$u -c /tmp/jar-$u -H "X-Test-User: $u" "$@"; }
+api=http://localhost/jupyter/user/$u/dask/clusters
+web -o /dev/null http://localhost/jupyter/user/$u/lab
+xsrf=$(awk '$6 == "_xsrf" {print $7}' /tmp/jar-$u | tail -1)
+req() { web -H "X-XSRFToken: $xsrf" "$@"; }
+# "New" button: create a cluster with the configured factory (RSDATSLURMCluster)
 id=$(req -X PUT "$api" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
 echo "cluster $id"
 # "Scale" button: one worker, then wait until it has joined
@@ -277,13 +350,19 @@ echo "workers: $n"
 [ "$n" -ge 1 ]
 req -X DELETE "$api/$id"
 SH
-check "Dask extension: New cluster + scale to 1 worker on Slurm (labextension API)" bash /tmp/labext_check.sh
+check "Dask extension: New cluster + scale to 1 worker on Slurm (labextension API, in $TESTUSER's JupyterLab)" bash /tmp/labext_check.sh "$TESTUSER"
 
-# JupyterLab must also come back after a restart once kernels have run (~/.ipython exists),
-# e.g. after a workspace reboot
+# The users' servers keep running when the hub restarts (the playbook runs again, a reboot of
+# the hub alone), and are reachable again through it
+systemctl restart rsdat-jupyterhub
+check "JupyterHub comes back after a restart, $TESTUSER's JupyterLab still running" bash -c '
+    for _ in $(seq 60); do curl -fs -o /dev/null '"$HUB"'/hub/api && break; sleep 2; done
+    systemctl is-active -q rsdat-jupyter-'"$TESTUSER"' &&
+    for _ in $(seq 30); do [ "$(curl -s -o /dev/null -w "%{http_code}" -b /tmp/jar-'"$TESTUSER"' -H "X-Test-User: '"$TESTUSER"'" '"$HUB"'/user/'"$TESTUSER"'/api/status)" = 200 ] && exit 0; sleep 2; done; exit 1'
+# and a user's server comes back after it stopped once kernels have run (~/.ipython exists)
 as_user 'mkdir -p ~/.ipython'
-systemctl restart rsdat-jupyterlab
-check "JupyterLab comes back after a restart" wait_http http://localhost/jupyter/api/status
+systemctl stop rsdat-jupyter-$TESTUSER
+check "$TESTUSER's JupyterLab starts again after it stopped" start_server "$TESTUSER"
 
 if [ "$fail" = 0 ]; then echo "ALL CHECKS PASSED"; else echo "SOME CHECKS FAILED"; fi
 exit $fail

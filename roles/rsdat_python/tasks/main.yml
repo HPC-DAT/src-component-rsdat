@@ -85,6 +85,8 @@
       - bokeh  # Dask dashboard
       - "dask-jobqueue=={{ rsdat_dask_jobqueue_version }}"
       - "jupyterlab=={{ rsdat_jupyterlab_version }}"
+      - "jupyterhub=={{ rsdat_jupyterhub_version }}"
+      - "jupyterhub-systemdspawner=={{ rsdat_jupyterhub_systemdspawner_version }}"
       - "dask-labextension=={{ rsdat_dask_labextension_version }}"
       - "jupyterlab-git=={{ rsdat_jupyterlab_git_version }}"
       - jupyter-server-proxy

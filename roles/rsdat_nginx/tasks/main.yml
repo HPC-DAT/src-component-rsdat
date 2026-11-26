@@ -18,5 +18,5 @@
     owner: root
     group: www-data
     mode: "0640"
-  diff: false   # has the Prefect password
+  diff: false   # has the Prefect password and the hub secret
   notify: Reload nginx

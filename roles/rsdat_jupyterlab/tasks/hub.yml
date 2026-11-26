@@ -1,0 +1,84 @@
+---
+# JupyterHub: nginx does the SRAM login and passes the user name with a secret; every user's
+# JupyterLab runs as their own Unix account (SystemdSpawner).
+
+# The hub's proxy (configurable-http-proxy) is a Node.js program
+- name: Install Node.js
+  ansible.builtin.apt:
+    name: [nodejs, npm]
+    state: present
+
+- name: Version of configurable-http-proxy
+  ansible.builtin.command:
+    cmd: "{{ rsdat_chp_command }} --version"
+  register: rsdat_chp_installed
+  changed_when: false
+  failed_when: false
+
+- name: Install configurable-http-proxy
+  when: rsdat_chp_installed.stdout | trim != rsdat_chp_version
+  ansible.builtin.shell:
+    cmd: >-
+      umask 022 && npm install --global --no-fund --no-audit --prefix /usr/local
+      configurable-http-proxy@{{ rsdat_chp_version }}
+  changed_when: true
+  notify: Restart JupyterHub
+
+- name: Hub directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+  loop:
+    - "{{ rsdat_jupyterhub_state_dir }}"
+    - "{{ rsdat_config_dir }}/jupyterhub"
+
+- name: Secret header between nginx and the hub
+  ansible.builtin.set_fact:
+    rsdat_jupyterhub_proxy_secret: >-
+      {{ lookup('ansible.builtin.password', rsdat_jupyterhub_proxy_secret_file,
+                chars=['ascii_letters', 'digits'], length=48) }}
+  no_log: true
+
+- name: Secret file readable by root only
+  ansible.builtin.file:
+    path: "{{ rsdat_jupyterhub_proxy_secret_file }}"
+    owner: root
+    group: root
+    mode: "0600"
+
+- name: JupyterHub configuration
+  ansible.builtin.template:
+    src: jupyterhub_config.py.j2
+    dest: "{{ rsdat_config_dir }}/jupyterhub/jupyterhub_config.py"
+    mode: "0600"
+  notify: Restart JupyterHub
+
+# An earlier version of this component ran one JupyterLab for everyone as rsdat_user
+- name: Stop the old shared JupyterLab
+  ansible.builtin.systemd:
+    name: rsdat-jupyterlab
+    state: stopped
+    enabled: false
+  failed_when: false
+
+- name: Remove the old shared JupyterLab's service
+  ansible.builtin.file:
+    path: /etc/systemd/system/rsdat-jupyterlab.service
+    state: absent
+
+- name: JupyterHub service
+  ansible.builtin.template:
+    src: rsdat-jupyterhub.service.j2
+    dest: /etc/systemd/system/rsdat-jupyterhub.service
+    mode: "0644"
+  notify: Restart JupyterHub
+
+- name: Enable and start JupyterHub
+  ansible.builtin.systemd:
+    name: rsdat-jupyterhub
+    enabled: true
+    state: started
+    daemon_reload: true

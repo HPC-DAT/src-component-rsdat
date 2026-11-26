@@ -1,11 +1,12 @@
 ---
-# RS-DAT on SURF Research Cloud: JupyterLab (Dask + git extensions) and a Prefect server on the
-# workspace, with Dask workers on a remote Slurm cluster through the SLURM-CLI-API-Proxy client.
+# RS-DAT on SURF Research Cloud: JupyterHub (a JupyterLab with Dask + git extensions for every
+# user) and a Prefect server on the workspace, with Dask workers on a remote Slurm cluster
+# through the SLURM-CLI-API-Proxy client.
 #
 # Run as a Research Cloud component (Ansible, runs on the workspace), or locally:
 #   sudo ansible-playbook rsdat.yml -e rsdat_slurm_api_url=https://slurm.example.org -e ...
 # See README.md for the parameters.
-- name: RS-DAT workspace (JupyterLab, Dask on Slurm via REST, Prefect)
+- name: RS-DAT workspace (JupyterHub, Dask on Slurm via REST, Prefect)
   hosts: localhost
   connection: local
   become: true

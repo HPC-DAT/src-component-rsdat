@@ -1,7 +1,7 @@
 ---
-- name: Restart JupyterLab
+# The users' servers keep running; they get changed settings when they start again
+- name: Restart JupyterHub
   ansible.builtin.systemd:
-    name: rsdat-jupyterlab
+    name: rsdat-jupyterhub
     state: restarted
     daemon_reload: true
-

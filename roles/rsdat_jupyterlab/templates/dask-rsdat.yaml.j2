@@ -65,33 +65,16 @@ jobqueue:
     worker-extra-args: {{ worker_args | to_json }}
     scheduler-options:
       host: {{ rsdat_dask_scheduler_host | to_json }}
-      port: {{ rsdat_dask_scheduler_port }}
-      dashboard_address: "127.0.0.1:{{ rsdat_dask_dashboard_port }}"
+      # each user's own port: ~/.config/dask/rsdat-user.yaml (written when their JupyterLab starts)
+      dashboard_address: "127.0.0.1:0"
 
 rsdat:
-  # where RSDATSLURMCluster runs the scheduler: "cluster" (Slurm job + SSH tunnel) or "workspace"
-  scheduler-location: {{ rsdat_dask_scheduler_location | to_json }}
-{% if rsdat_dask_scheduler_location == 'cluster' %}
-  scheduler:
-    cores: {{ rsdat_dask_scheduler_cores }}
-    memory: "{{ rsdat_dask_scheduler_memory }}"
-    walltime: "{{ rsdat_dask_scheduler_walltime }}"
-    job-extra-directives: {{ ((['--output=/dev/null'] if rsdat_dask_log_directory | length > 0 else []) + (rsdat_dask_scheduler_job_extra_directives | list)) | to_json }}
-    start-timeout: {{ rsdat_dask_scheduler_start_timeout }}
-    tunnel-give-up: {{ rsdat_dask_tunnel_give_up }}
-{% endif %}
-{% if rsdat_dask_scheduler_location == 'cluster' or rsdat_dask_worker_route == 'gateway' %}
+  # SSH server on this workspace that the gateway jobs' tunnels go to (as the user, with their
+  # tunnel key: ~/.config/dask/rsdat-user.yaml)
   tunnel:
     host: {{ rsdat_dask_tunnel_host | to_json }}
     port: {{ rsdat_dask_tunnel_port }}
-    user: {{ rsdat_user | to_json }}
-    key-file: {{ (rsdat_dask_tunnel_dir ~ '/id_ed25519') | to_json }}
     host-key-file: {{ rsdat_dask_tunnel_host_key | to_json }}
-{% endif %}
-{% if rsdat_dask_scheduler_location == 'workspace' %}
-  # how the scheduler on this workspace reaches the workers: "gateway" or "direct"
-  worker-route: {{ rsdat_dask_worker_route | to_json }}
-{%   if rsdat_dask_worker_route == 'gateway' %}
   gateway:
     network: {{ rsdat_dask_worker_network | to_json }}
     cores: {{ rsdat_dask_gateway_cores }}
@@ -104,34 +87,20 @@ rsdat:
     worker-cores: {{ rsdat_dask_gateway_worker_cores }}
     worker-memory: "{{ rsdat_dask_gateway_worker_memory }}"
     job-extra-directives: {{ ((['--output=/dev/null'] if rsdat_dask_log_directory | length > 0 else []) + (rsdat_dask_gateway_job_extra_directives | list)) | to_json }}
-    start-timeout: {{ rsdat_dask_scheduler_start_timeout }}
+    start-timeout: {{ rsdat_dask_gateway_start_timeout }}
     tunnel-give-up: {{ rsdat_dask_tunnel_give_up }}
-{%   endif %}
   # Host the workers use to reach the scheduler (distributed's own contact_address option
   # has no effect)
   scheduler-contact-host: {{ (rsdat_dask_contact_host | to_json) if rsdat_dask_contact_host else 'null' }}
-{% endif %}
 
-distributed:
-  dashboard:
-    # dashboards are reached through JupyterLab (jupyter-server-proxy)
-    link: "{{ rsdat_jupyterlab_path }}proxy/{port}/status"
 {% if rsdat_dask_tls | bool %}
+distributed:
+  # (the dashboard link to the user's JupyterLab: ~/.config/dask/rsdat-user.yaml)
   comm:
-    # TLS for scheduler, workers and clients; plain tcp:// connections are refused.
-    # RSDATSLURMCluster passes the certificate to the workers in the job script.
+    # TLS for scheduler, workers and clients; plain tcp:// connections are refused. Every user
+    # has their own CA and certificate (~/.config/dask/rsdat-user.yaml); RSDATSLURMCluster
+    # passes them to the workers in the job script.
     require-encryption: true
-    tls:
-      ca-file: {{ (rsdat_dask_tls_dir ~ '/ca.pem') | to_json }}
-      scheduler:
-        cert: {{ (rsdat_dask_tls_dir ~ '/dask.pem') | to_json }}
-        key: {{ (rsdat_dask_tls_dir ~ '/dask.key') | to_json }}
-      worker:
-        cert: {{ (rsdat_dask_tls_dir ~ '/dask.pem') | to_json }}
-        key: {{ (rsdat_dask_tls_dir ~ '/dask.key') | to_json }}
-      client:
-        cert: {{ (rsdat_dask_tls_dir ~ '/dask.pem') | to_json }}
-        key: {{ (rsdat_dask_tls_dir ~ '/dask.key') | to_json }}
 {% endif %}
 
 labextension:

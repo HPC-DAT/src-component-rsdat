@@ -2,18 +2,18 @@
 
 SURF Research Cloud component (Ansible) for **RS-DAT** on an Ubuntu workspace:
 
-- **JupyterLab** with the **Dask** extension (`dask-labextension`) and the **git** extension (`jupyterlab-git`)
-- **Dask on Slurm**: the Dask scheduler runs on the workspace (in JupyterLab), the workers run as jobs on a remote Slurm cluster. The workspace never has to connect to the compute nodes: a small gateway job opens an SSH tunnel back to the workspace, through which the scheduler reaches the workers (see [Networking](#networking)). Jobs are submitted and cancelled through the cluster's **Slurm REST API**, using the [SLURM-CLI-API-Proxy client](https://github.com/SLURM-CLI-API-Proxy/SLURM-CLI-API-Proxy-client) (`sbatch`, `squeue`, `scancel`, … over REST). The workspace needs no Slurm installation, no munge and no SSH access to the cluster.
+- **JupyterHub**: every member of the CO gets their own **JupyterLab**, running as their own Unix account, with the **Dask** extension (`dask-labextension`) and the **git** extension (`jupyterlab-git`)
+- **Dask on Slurm**: each user's Dask scheduler runs on the workspace (in their JupyterLab), the workers run as jobs on a remote Slurm cluster, under the user's own Slurm token. The workspace never has to connect to the compute nodes: a small gateway job opens an SSH tunnel back to the workspace, to a Unix socket only that user can use, through which the scheduler reaches the workers (see [Networking](#networking)). Jobs are submitted and cancelled through the cluster's **Slurm REST API**, using the [SLURM-CLI-API-Proxy client](https://github.com/SLURM-CLI-API-Proxy/SLURM-CLI-API-Proxy-client) (`sbatch`, `squeue`, `scancel`, … over REST). The workspace needs no Slurm installation, no munge and no SSH access to the cluster.
 - **Prefect server** (UI and API) for workflows
 
-JupyterLab and Prefect are published through **SRC-Nginx** with SRAM login, at `https://<workspace>/jupyter/` and `https://<workspace>/prefect/`.
+JupyterHub and Prefect are published through **SRC-Nginx** with SRAM login, at `https://<workspace>/jupyter/` and `https://<workspace>/prefect/`.
 
 ```
- browser ──SRAM──▶ SRC-Nginx ──▶ JupyterLab + Dask scheduler ──sbatch/scancel (REST)──▶ slurmrestd
-                       │           │  ▲ :8786 (TLS)                                        │
-                       └──▶ Prefect│  └──────────────────────── Dask workers (Slurm jobs) ◀─┘
-                                   │ SOCKS 127.0.0.1:<port>          ▲ internal network
-                     workspace sshd◀──── SSH tunnel (-R) ──── gateway job (Slurm job)
+ browser ──SRAM──▶ SRC-Nginx ──▶ JupyterHub ──▶ alice's JupyterLab + Dask scheduler ──sbatch (REST)──▶ slurmrestd
+                       │                  (as alice)  │  ▲ :8786-8835 (TLS, alice's CA)             │
+                       └──▶ Prefect                   │  └──────────── alice's Dask workers (Slurm jobs) ◀─┘
+                                                      │ SOCKS on ~alice/.cache/rsdat/gateway/*.sock  ▲ internal network
+                              tunnel sshd :2222 ◀── SSH tunnel (-R socket:socket, as alice) ── alice's gateway job
 ```
 
 Status: prototype (RS-DAT catalogue item for HPC-DAT). Tested on Ubuntu 24.04 in a container, against a single-node Slurm 25.05 test cluster (see [Testing](#testing)). It has not yet been tested on a real Research Cloud workspace or a production cluster.
@@ -22,7 +22,10 @@ Status: prototype (RS-DAT catalogue item for HPC-DAT). Tested on Ubuntu 24.04 in
 
 1. Create an Ansible component in the Research Cloud portal pointing to this repository, playbook `rsdat.yml`.
 2. In the catalogue item, put the **SRC-Nginx** component (and SRC-External/SRAM as usual) **before** this one.
-3. Set the component parameters (below). The required ones are `rsdat_slurm_api_url` and the worker environment: `rsdat_dask_worker_image` or `rsdat_dask_worker_python`. On Snellius, also set `rsdat_dask_worker_network: 172.18.0.0/16` (internal network), and allow TCP 8786 into the workspace from the compute nodes' egress addresses.
+3. Set the component parameters (below). The required ones are `rsdat_slurm_api_url`, `rsdat_dask_worker_network` (on Snellius `172.18.0.0/16`, the internal network) and the worker environment: `rsdat_dask_worker_image` or `rsdat_dask_worker_python`.
+4. In the workspace's security group, allow from the compute nodes' egress addresses: TCP **2222** (the tunnel SSH server) and TCP **8786–8835** (the users' Dask schedulers, `rsdat_dask_scheduler_ports`).
+
+Users log in with SRAM and must have an account on the workspace: Research Cloud creates them for the CO's members.
 
 Locally, on an Ubuntu machine with SRC-Nginx:
 
@@ -52,53 +55,47 @@ sudo ansible-playbook rsdat.yml \
 | `rsdat_dask_job_extra_directives` | `[]` | Extra `#SBATCH` options, e.g. `["--constraint=a100"]` |
 | `rsdat_dask_log_directory` | `$HOME/.rsdat/dask-logs` | Directory on the cluster for worker logs, one file per job. The job creates it, so nothing needs to be set up on the cluster |
 | `rsdat_dask_job_directory` | `""` (Slurm user's home) | Working directory of the worker jobs on the cluster, created by the job if missing |
-| `rsdat_dask_scheduler_location` | `workspace` | Where the Dask scheduler runs: `workspace` (in JupyterLab) or `cluster` (a Slurm job that opens an SSH tunnel to the workspace). See [Networking](#networking) |
-| `rsdat_dask_worker_route` | `gateway` | Scheduler on the workspace: how it reaches the workers, `gateway` (through a gateway job's SSH tunnel) or `direct` |
 | `rsdat_dask_gateway_cores`, `rsdat_dask_gateway_memory`, `rsdat_dask_gateway_walltime` | `16`, `28GiB`, `12:00:00` | Gateway job; partition and account as the workers. Resubmitted when it ends while clusters use it |
 | `rsdat_dask_gateway_job_extra_directives` | `[]` | Extra `#SBATCH` options for the gateway job |
 | `rsdat_dask_gateway_renew_before` | `1800` | Seconds before the gateway job's walltime that its replacement starts (at most a quarter of the walltime) |
 | `rsdat_dask_gateway_worker_cores`, `rsdat_dask_gateway_worker_memory` | `14`, `24GiB` | Threads and memory limit of the gateway's worker: less than the job's, so it can't slow down the tunnel or push it out of memory |
 | `rsdat_dask_gateway_worker` | `true` | Also run a Dask worker in the gateway job, on its cores and memory. The defaults (16 cores, 28 GiB) are the share Snellius charges for a job on a shared node anyway; elsewhere set them lower. It joins on top of `scale(jobs=N)` and stays until the gateway job ends |
 | `rsdat_dask_gateway_idle_timeout` | `300` | Seconds after which a gateway job ends when the process that uses it is gone without closing its clusters |
-| `rsdat_dask_worker_network` | `""` | Network (CIDR) the workers (and a scheduler on the cluster) listen on and advertise, e.g. `172.18.0.0/16` on Snellius. Each job picks its node's address in this network when it starts |
-| `rsdat_dask_scheduler_cores`, `rsdat_dask_scheduler_memory`, `rsdat_dask_scheduler_walltime` | `1`, `2GiB`, `12:00:00` | Scheduler job (scheduler on the cluster); partition and account as the workers. The cluster ends with this job |
-| `rsdat_dask_scheduler_job_extra_directives` | `[]` | Extra `#SBATCH` options for the scheduler job |
-| `rsdat_dask_scheduler_start_timeout` | `900` | Seconds a new cluster waits for the scheduler or gateway job to start and its tunnel to open |
-| `rsdat_dask_tunnel_host`, `rsdat_dask_tunnel_port` | `rsdat_fqdn`, `22` | SSH server on the workspace that the gateway's or scheduler's tunnel goes to |
-| `rsdat_dask_tunnel_give_up` | `600` | The gateway or scheduler job stops after this many seconds without a tunnel |
+| `rsdat_dask_worker_network` | — (required) | Network (CIDR) the workers listen on and advertise, e.g. `172.18.0.0/16` on Snellius. Each job picks its node's address in this network when it starts; the gateway only connects to this network |
+| `rsdat_dask_gateway_start_timeout` | `900` | Seconds a new cluster waits for the gateway job to start and its tunnel to open |
+| `rsdat_dask_tunnel_host`, `rsdat_dask_tunnel_port` | `rsdat_fqdn`, `2222` | The tunnel SSH server on the workspace (a separate one; port 22 isn't changed). Open the port to the compute nodes |
+| `rsdat_dask_tunnel_allow_groups` | `[]` | Only members of these Unix groups may open tunnels (`[]` = every user) |
+| `rsdat_dask_tunnel_give_up` | `600` | The gateway job stops after this many seconds without a tunnel |
 | `rsdat_dask_worker_port`, `rsdat_dask_nanny_port` | `40000:40099`, `40100:40199` | Fixed port ranges for workers and nannies, so a firewall can allow them (`""` = random) |
-| `rsdat_dask_scheduler_port` | `8786` | Scheduler on the workspace: port the workers use to reach it |
-| `rsdat_dask_scheduler_host` | `0.0.0.0` | Scheduler on the workspace: address it listens on |
-| `rsdat_dask_contact_host` | `rsdat_fqdn` | Scheduler on the workspace: host the workers use to reach it (`""` = the scheduler's own address) |
-| `rsdat_dask_tls` | `true` | TLS between scheduler, workers and clients, with the workspace's own CA (see [Security notes](#security-notes)) |
+| `rsdat_dask_scheduler_ports` | `8786:8835` | Each user's scheduler gets their own port from this range (first:last), assigned at their first login. Open the range to the compute nodes |
+| `rsdat_dask_scheduler_host` | `0.0.0.0` | Address the schedulers listen on |
+| `rsdat_dask_contact_host` | `rsdat_fqdn` | Host the workers use to reach the scheduler (`""` = the scheduler's own address) |
+| `rsdat_dask_tls` | `true` | TLS between scheduler, workers and clients, with each user's own CA (see [Security notes](#security-notes)) |
+| `rsdat_jupyterhub_admin_users` | `[]` | JupyterHub admins: can see and stop other users' servers |
+| `rsdat_jupyterhub_blocked_users`, `rsdat_jupyterhub_min_uid` | `[]`, `1000` | Accounts that may not log in (besides `root` and `rsdat_user`), lowest UID that may |
+| `rsdat_jupyterhub_mem_limit`, `rsdat_jupyterhub_cpu_limit` | `""` | Limits per user's JupyterLab (systemd), e.g. `8G` and `2` |
+| `rsdat_jupyterhub_disable_user_sudo` | `false` | No sudo in the users' JupyterLab terminals (systemd's NoNewPrivileges), also for CO admins |
 | `rsdat_fqdn` | `workspace_fqdn`, else the VM's FQDN | Workspace host name. Research Cloud passes `workspace_fqdn` (e.g. `daskprefectsrv.advisorssrcdemo.src.surf-hosted.nl`). Set `rsdat_fqdn` to override |
 | `rsdat_dask_python_version` | `3.12` | Python minor version of workspace and workers; the playbook stops if the workspace's differs |
 | `rsdat_slurm_proxy_pip_spec` | fork branch with the fixes | pip spec of the SLURM-CLI-API-Proxy client; pin to a tag or commit once merged upstream |
 | `rsdat_extra_pip_packages` | `[]` | Extra Python packages for the notebooks only. Packages the workers need too go in `worker-image/requirements.txt` |
-| `rsdat_nginx_enabled` | `true` | Publish JupyterLab and Prefect through SRC-Nginx. `false` is for testing on a VM without SRC-Nginx only, see below |
+| `rsdat_nginx_enabled` | `true` | Publish JupyterHub and Prefect through SRC-Nginx. Required: the login is SRC-Nginx's SRAM login |
 | `rsdat_prefect_enabled` | `true` | Install and run the Prefect server |
 | `rsdat_prefect_api_auth` | `true` | Protect the Prefect API with a generated password (`/etc/rsdat/prefect-api-password`) instead of SRAM, so Dask workers can report Prefect task states |
 | `rsdat_prefect_api_url` | `https://<rsdat_fqdn>/prefect/machine-api` | Prefect API for notebooks and Dask workers (password, no SRAM login); without nginx `http://<rsdat_fqdn>:4200/api` |
 | `rsdat_fqdn_resolve_locally` | `true` | Resolve `rsdat_fqdn` to `127.0.0.1` on the workspace (`/etc/hosts`) |
 | `rsdat_nginx_root_redirect` | `false` | Redirect `/` to JupyterLab (only if no other component serves `/`) |
-| `rsdat_user` | `rsdat` | Unix user that runs JupyterLab and Prefect |
+| `rsdat_user` | `rsdat` | Service account that runs Prefect; the users' JupyterLab get its group, to read the workspace's Slurm settings |
 
 Dask, distributed and the serialization libraries are pinned in `worker-image/requirements.txt`, which the workspace and the worker image both install. Other versions and settings are in `group_vars/all.yml` and `roles/*/defaults/main.yml`.
 
-**Testing on a VM without SRC-Nginx.** Run the playbook with `-e rsdat_nginx_enabled=false`. JupyterLab and Prefect then listen on `127.0.0.1` only, and you reach them through an SSH tunnel:
-
-```bash
-ssh -L 8888:127.0.0.1:8888 -L 4200:127.0.0.1:4200 <user>@<workspace>
-# http://localhost:8888/jupyter/   and   http://localhost:4200/prefect/
-```
-
-JupyterLab has no login of its own, so anyone with a shell on the VM can use it as `rsdat`. Don't use this for a shared workspace.
-
 ## Using it
 
-**Start here.** Opening `/jupyter/` shows `RS-DAT-start-here.ipynb`: how the workspace works, a cell to store your Slurm token, a check against the cluster, a first Dask cluster, Prefect, and what to do when something fails. It's the user's own copy (never overwritten by the playbook; the original is in `/opt/rsdat/share`). New terminals show whether a Slurm token is set and when it expires. `rsdat_jupyterlab_open_start_here: false` keeps JupyterLab's own start page.
+**Logging in.** `https://<workspace>/jupyter/` logs you in with SRAM and starts your own JupyterLab, as your own account on the workspace, in your home directory. Other users can't see your files (as far as the home directories' permissions allow), your Dask cluster or your Slurm token. JupyterHub's control panel (`/jupyter/hub/home`) stops and starts your server.
 
-**Slurm token.** The Slurm REST API needs a token. If none was set as a parameter, open a terminal in JupyterLab and run:
+**Start here.** Your JupyterLab opens `RS-DAT-start-here.ipynb`: how the workspace works, a cell to store your Slurm token, a check against the cluster, a first Dask cluster, Prefect, and what to do when something fails. It's your own copy, put in your home at your first login and never overwritten (the original is in `/opt/rsdat/share`). New terminals show whether a Slurm token is set and when it expires. `rsdat_jupyterlab_open_start_here: false` keeps JupyterLab's own start page.
+
+**Slurm token.** The Slurm REST API needs a token. Each user sets their own (a token given as `rsdat_slurm_jwt` is for everyone instead): open a terminal in JupyterLab and run:
 
 ```bash
 rsdat-slurm-token        # paste the output of 'scontrol token lifespan=86400' run on the cluster
@@ -117,11 +114,11 @@ cluster.scale(jobs=4)           # or cluster.adapt(maximum_jobs=10)
 client = Client(cluster)
 ```
 
-`RSDATSLURMCluster` is dask-jobqueue's `SLURMCluster`, adapted to a workspace that shares no network or filesystem with the cluster. The Dask sidebar uses it too. By default the scheduler runs in this JupyterLab and the first cluster also submits the gateway job, and waits until its tunnel is open (as long as the job waits in the queue). `cluster.close()` cancels the worker jobs, and the gateway job when no other cluster in the same process uses it. Plain `SLURMCluster()` doesn't work here: it doesn't send the certificates to the jobs and can't reach the workers.
+`RSDATSLURMCluster` is dask-jobqueue's `SLURMCluster`, adapted to a workspace that shares no network or filesystem with the cluster. The Dask sidebar uses it too. The scheduler runs in your JupyterLab, on your own port, and the first cluster also submits your gateway job, and waits until its tunnel is open (as long as the job waits in the queue). `cluster.close()` cancels the worker jobs, and the gateway job when no other cluster in the same process uses it. Plain `SLURMCluster()` doesn't work here: it doesn't send the certificates to the jobs and can't reach the workers.
 
 Any setting can be overridden per cluster, e.g. `RSDATSLURMCluster(cores=16, memory="32GiB", queue="genoa")`. `sbatch`, `squeue` and `scancel` also work in the JupyterLab terminal.
 
-**When a cluster doesn't start.** Creating a cluster first checks the Slurm REST API, then submits the gateway job: a wrong API URL or token, or a partition, account or resources that Slurm refuses, fail the creation with Slurm's reason, in the notebook and as the Dask sidebar's error. Worker jobs that Slurm refuses later, when scaling, don't fail the cluster: the reason is in the notebook's output (cluster made in a notebook) or in `journalctl -u rsdat-jupyterlab` (made in the sidebar), and the cluster just doesn't grow.
+**When a cluster doesn't start.** Creating a cluster first checks the Slurm REST API, then submits the gateway job: a wrong API URL or token, or a partition, account or resources that Slurm refuses, fail the creation with Slurm's reason, in the notebook and as the Dask sidebar's error. Worker jobs that Slurm refuses later, when scaling, don't fail the cluster: the reason is in the notebook's output (cluster made in a notebook) or in your JupyterLab's log, `journalctl -u rsdat-jupyter-<user>` (made in the sidebar; as root), and the cluster just doesn't grow.
 
 **Prefect.** The UI is at `https://<workspace>/prefect/`. Flows run from notebooks report to this server (`PREFECT_API_URL` is set in JupyterLab).
 
@@ -176,67 +173,48 @@ Dask needs connections in **both** directions between the scheduler and its work
 
 Each worker job runs two processes, each with its own port: the **nanny**, a small supervisor that starts the worker process and restarts it when it crashes or exceeds its memory limit, and the **worker** itself. The scheduler connects to both: to the worker for data and `client.run`, and to the nanny to restart or stop the worker.
 
-Three set-ups, with `rsdat_dask_scheduler_location` and `rsdat_dask_worker_route`:
+Every user's scheduler runs in their own JupyterLab, so it doesn't wait in the queue, isn't limited by a walltime and uses no budget; only the workers are jobs. The workspace only uses the Slurm REST API: it never logs in to the cluster with SSH. The jobs connect to the workspace.
 
-| | Scheduler | Scheduler → workers | Cluster firewall | Workspace firewall |
-|---|---|---|---|---|
-| **Gateway** (default) | in JupyterLab | through the gateway job's SSH tunnel | nothing | 8786 and SSH from the compute nodes |
-| **Scheduler on the cluster** | Slurm job | inside the cluster | nothing | SSH from the compute nodes |
-| **Direct** | in JupyterLab | directly | workspace → workers' ports | 8786 from the compute nodes |
+| Connection | From → to | Port | Security group of the workspace |
+|---|---|---|---|
+| Workers → scheduler | compute nodes → workspace | the user's port from `rsdat_dask_scheduler_ports` (8786–8835), TLS | allow from the compute nodes' egress addresses |
+| Gateway tunnel | compute node → workspace | 2222 (`rsdat_dask_tunnel_port`), SSH | allow from the compute nodes' egress addresses |
+| Scheduler → workers, workers ↔ workers | inside the cluster, through the tunnel | `rsdat_dask_worker_port`, `rsdat_dask_nanny_port` | nothing |
+| Prefect tasks → Prefect API | compute nodes → workspace | 443 | as for the users |
 
-None of them logs in to the cluster with SSH: the workspace only uses the Slurm REST API, and where SSH is used, a job on the cluster connects to the workspace.
-
-### Gateway (default)
-
-`rsdat_dask_scheduler_location: workspace`, `rsdat_dask_worker_route: gateway`. The scheduler runs in JupyterLab, so it doesn't wait in the queue, isn't limited by a walltime and uses no budget; only the workers are jobs.
-
-- **Workers → scheduler:** directly, to `rsdat_dask_contact_host:rsdat_dask_scheduler_port` (TCP 8786, TLS). The workspace's security group must allow this port from the compute nodes' egress addresses.
+- **Workers → scheduler:** directly, to `rsdat_dask_contact_host:<the user's port>` (TLS). The hub gives every user their own port from `rsdat_dask_scheduler_ports` at their first login (kept in `/var/lib/rsdat/jupyterhub/scheduler-ports.json`), and their JupyterLab writes it into `~/.config/dask/rsdat-user.yaml`. So the range limits how many users can have a cluster; each user has one at a time.
 - **Scheduler → workers:** the workers listen on the cluster's internal network (`rsdat_dask_worker_network`, `172.18.0.0/16` on Snellius), where they also reach each other. The workspace can't reach that network, so:
-  1. With its first cluster, a JupyterLab process submits a **gateway job**: `ssh -N -R 127.0.0.1:<port> rsdat@<workspace>`, OpenSSH's reverse dynamic forward. On the workspace, `127.0.0.1:<port>` is then a SOCKS proxy that connects from the gateway's node.
-  With `rsdat_dask_gateway_worker` the gateway job also runs a Dask worker for the cluster, on the job's cores and memory: the scheduler's address on the workspace is fixed (`tls://<rsdat_dask_contact_host>:8786`), so the job knows it before the scheduler starts.
-  2. In that process, Dask's connections to addresses in the worker network go through the proxy; everything else connects directly. TLS runs end to end through it. No root, iptables or extra software on the workspace.
-  3. The gateway is shared by the process's clusters and cancelled with the last cluster. Before its walltime (`rsdat_dask_gateway_walltime`) it is replaced without a gap: `rsdat_dask_gateway_renew_before` seconds earlier (30 minutes; at most a quarter of the walltime) a new gateway job starts on a new port; once its tunnel works, new connections to the workers go through it, the old gateway's worker is retired (Dask moves its data to other workers first) and the old job is cancelled. On Snellius that means two gateway jobs for up to 30 minutes every 12 hours. If a gateway job ends anyway (cancelled, node failure), a new one is submitted within 30 seconds. If the process ends without closing its clusters, it cancels the gateway at exit; after a crash or `kill -9`, the job ends by itself `rsdat_dask_gateway_idle_timeout` seconds later (default 300): the process holds a lease connection through the gateway to a small listener in the job, and the job stops when no lease has been open for that long. While it's being resubmitted, the scheduler can't reach the workers: results and restarts wait, but the workers stay registered (they connect to the scheduler themselves).
-- Notebooks that connect with `Client("tls://…:8786")` from another kernel talk to the scheduler only, so they need no gateway. `client.run` and `gather` go through the scheduler too.
+  1. With its first cluster, a JupyterLab process submits a **gateway job**. The job runs a small SOCKS proxy on a Unix socket in its private directory on the node and forwards it to the workspace with `ssh -R <socket on the workspace>:<socket on the node>`, logged in as the user. On the workspace the socket is in `~/.cache/rsdat/gateway/` (mode 700; the socket itself 600): only that user (and root) can use it. The proxy only connects to the worker network.
+  With `rsdat_dask_gateway_worker` the gateway job also runs a Dask worker for the cluster, on the job's cores and memory: the scheduler's address on the workspace is fixed (`tls://<rsdat_dask_contact_host>:<the user's port>`), so the job knows it before the scheduler starts.
+  2. In that process, Dask's connections to addresses in the worker network go through the socket; everything else connects directly. TLS runs end to end through it. No root, iptables or extra software on the workspace.
+  3. The gateway is shared by the process's clusters and cancelled with the last cluster. Before its walltime (`rsdat_dask_gateway_walltime`) it is replaced without a gap: `rsdat_dask_gateway_renew_before` seconds earlier (30 minutes; at most a quarter of the walltime) a new gateway job starts on a new socket; once its tunnel works, new connections to the workers go through it, the old gateway's worker is retired (Dask moves its data to other workers first) and the old job is cancelled. On Snellius that means two gateway jobs for up to 30 minutes every 12 hours. If a gateway job ends anyway (cancelled, node failure), a new one is submitted within 30 seconds. If the process ends without closing its clusters, it cancels the gateway at exit; after a crash or `kill -9`, the job ends by itself `rsdat_dask_gateway_idle_timeout` seconds later (default 300): the process holds a lease through the proxy, and the job stops when no lease has been open for that long. While it's being resubmitted, the scheduler can't reach the workers: results and restarts wait, but the workers stay registered (they connect to the scheduler themselves).
+- **The tunnel SSH server** (`rsdat-tunnel-sshd`, port 2222) is a second SSH server, only for these tunnels; the workspace's own SSH server on port 22 isn't changed. It accepts only the users' tunnel keys (`~/.config/rsdat/dask-tunnel/authorized_keys`, written when their JupyterLab starts; not `~/.ssh/authorized_keys`), and only remote forwards to Unix sockets: no shell or command, no TCP forwarding in either direction, no connections into the workspace. A socket is created as the user, so only where they may write.
+- Notebooks that connect with `Client("tls://…")` from another kernel talk to the scheduler only, so they need no gateway. `client.run` and `gather` go through the scheduler too.
 - Traffic between the scheduler and the workers (task results, data the notebook gathers) goes through one SSH connection on the gateway's node.
 
-### Scheduler on the cluster
-
-`rsdat_dask_scheduler_location: cluster`. The scheduler is a Slurm job next to the workers, so all Dask traffic stays inside the cluster. Only the notebook (and the Dask sidebar and dashboard) on the workspace needs the scheduler, and it reaches it through an SSH tunnel that the scheduler job opens to the workspace:
-
-1. `RSDATSLURMCluster()` picks two free ports on the workspace's `127.0.0.1` and submits the scheduler job over REST.
-2. The job starts the scheduler on the node's address in `rsdat_dask_worker_network`, then runs `ssh -N -R 127.0.0.1:<port>:<scheduler> -R 127.0.0.1:<port>:<dashboard> rsdat@<workspace>`. The tunnel is restarted when it drops.
-3. The notebook connects to `tls://127.0.0.1:<port>`. Worker jobs get the scheduler's address in the cluster.
-
-- The scheduler job uses `rsdat_dask_scheduler_cores`/`_memory`/`_walltime` in the workers' partition and account. When it ends, the workers stop too (after their death timeout), so give it the longest walltime you need. It also stops when it can't open the tunnel for `rsdat_dask_tunnel_give_up` seconds, e.g. when the workspace is gone.
-- Creating a cluster waits for the scheduler job in the queue.
-
-### Direct
-
-`rsdat_dask_scheduler_location: workspace`, `rsdat_dask_worker_route: direct`. The scheduler runs in JupyterLab and connects to the workers itself. Besides 8786 into the workspace, the cluster firewall must allow the workspace to reach the workers' and nannies' ports (fixed ranges `40000:40099` and `40100:40199`) on `rsdat_dask_worker_network`. Doesn't work on Snellius: its firewall blocks the workspace from the compute nodes.
-
-### Common to all
+### Common
 
 - The worker network is picked by network, not interface name, because names differ per node type. Each job uses the node's address in `rsdat_dask_worker_network`, and stops with an error if the node has none.
-- On Snellius the public VLAN (145.136.56.0/21) only reaches the outside, not other compute nodes; use the internal network `172.18.0.0/16`. InfiniBand (172.22.0.0/16) should work as well but wasn't tested. Checked on Snellius: rome nodes reach each other by hostname (internal Ethernet) and reach a Research Cloud workspace on port 22, and workers reach a scheduler on the workspace on 8786.
-- With the gateway or the scheduler on the cluster, the workspace's SSH server must accept key logins for `rsdat_user` from the compute nodes (`rsdat_dask_tunnel_host:rsdat_dask_tunnel_port`).
+- On Snellius the public VLAN (145.136.56.0/21) only reaches the outside, not other compute nodes; use the internal network `172.18.0.0/16`. InfiniBand (172.22.0.0/16) should work as well but wasn't tested. Checked on Snellius: rome nodes reach each other by hostname (internal Ethernet) and reach a Research Cloud workspace on port 22, and workers reach a scheduler on the workspace on 8786. (Port 2222 and the rest of the scheduler range still need checking there.)
 - If the workspace has a private IP behind a floating/NAT address, `rsdat_dask_contact_host` must be its public name or IP (default: `rsdat_fqdn`). dask-jobqueue always gives workers the scheduler's listening address, and distributed's `contact_address` option for the scheduler has no effect (checked with distributed 2026.8.0), hence `RSDATSLURMCluster`.
 
 ## Security notes
 
-- **Dask uses TLS** (`rsdat_dask_tls: true`). Anyone who can open a connection to a Dask scheduler or worker can run code there: as `rsdat` on the workspace, and as your Slurm user on the compute nodes. The scheduler's and workers' ports are reachable from the cluster network, which every cluster user shares (and with the scheduler on the workspace, port 8786 there).
-  - The playbook creates a private CA and one certificate for this workspace in `~rsdat/.config/rsdat/dask-tls` (mode 600; the CA key is deleted afterwards).
-  - The Dask config requires TLS for every connection, so a connection without this certificate is refused.
-  - `RSDATSLURMCluster` writes the certificate into the job script, because the workspace and the cluster share no filesystem. On the node, the job stores it in `$TMPDIR` (mode 600) and removes it when the job ends. Only you and the cluster admins can read the job script.
-  - `Client("tls://…")` in notebooks, including the Dask sidebar's snippet, picks up the certificate from the Dask config. Plain `SLURMCluster()` doesn't send the certificate to the workers, so use `RSDATSLURMCluster`.
-  - To create a new certificate, delete the directory, rerun the playbook and restart running clusters.
+- **Login.** SRC-Nginx does the SRAM login and passes the user name to JupyterHub (`REMOTE_USER`), with a secret header (`/etc/rsdat/jupyterhub/proxy-secret`, root only). The hub's proxy listens on `127.0.0.1`, which every user on the workspace can reach; without the secret nobody is logged in there. The name must be an account on the workspace with a UID of at least 1000, not `root` or `rsdat_user`. The hub checks the name again every minute and before every start, and every user's JupyterLab refuses requests that nginx sent for another SRAM user (e.g. after someone else logged in to SRAM in the same browser).
+- **Every user's JupyterLab runs as their own account** (SystemdSpawner: a systemd unit per user, with a private `/tmp`). The hub runs as root to start them. Users share the workspace's network: services that listen on `127.0.0.1` are reachable for everyone on it. JupyterLab and kernels protect themselves (tokens); the Dask dashboards (random ports on `127.0.0.1`) don't, so users can see each other's dashboards (not run anything there).
+- **Dask uses TLS** (`rsdat_dask_tls: true`), with **every user's own CA**. Anyone who can open a connection to a Dask scheduler or worker can run code there: as the user on the workspace, and as their Slurm user on the compute nodes. The schedulers' ports are reachable from the internet (as far as the security group allows), the workers' ports from the cluster network, which every cluster user shares.
+  - Each user's JupyterLab creates a private CA and one certificate in `~/.config/rsdat/dask-tls` when it first starts (mode 600; the CA key is deleted afterwards). Their scheduler, workers and clients accept only certificates of that CA, so other users (with their own certificates) are refused as well.
+  - The Dask config requires TLS for every connection, so a connection without the certificate is refused.
+  - `RSDATSLURMCluster` writes the certificate into the job script, because the workspace and the cluster share no filesystem. On the node, the job stores it in `$TMPDIR` (mode 600) and removes it when the job ends. Only the user and the cluster admins can read the job script.
+  - `Client("tls://…")` in notebooks, including the Dask sidebar's snippet, picks up the certificate from the Dask config (`~/.config/dask/rsdat-user.yaml`). Plain `SLURMCluster()` doesn't send the certificate to the workers, so use `RSDATSLURMCluster`.
+  - To create a new certificate, delete the directory and restart your JupyterLab (and running clusters).
 
-- **SSH tunnel key** (gateway, scheduler on the cluster). The playbook creates a key in `~rsdat/.config/rsdat/dask-tunnel` and allows it in `~rsdat/.ssh/authorized_keys` with `restrict,port-forwarding,permitlisten="127.0.0.1:*",command="/bin/false"`. Because `port-forwarding` also re-enables `-L`, `/etc/ssh/sshd_config.d/rsdat-dask-tunnel.conf` limits `rsdat` to remote forwarding (`AllowTcpForwarding remote`, `PermitListen 127.0.0.1:*`); the playbook checks with `sshd -T` that the SSH server applies it. So the key can only open listening ports on the workspace's `127.0.0.1`: no shell, no connections into the workspace or its network, no agent or X11. `rsdat` is meant only for this: don't use it for interactive SSH logins. The gateway or scheduler job gets the key, and the workspace's host key for `known_hosts`, in its job script, like the certificates. Someone with the key could open a port on the workspace's `127.0.0.1` and wait for connections; Dask clients only talk to it with the workspace's TLS certificate, which is in the same job script.
+- **Tunnel key** (one per user, `~/.config/rsdat/dask-tunnel`, created when their JupyterLab first starts). It works only on the tunnel SSH server (port 2222), which allows nothing but remote forwards to Unix sockets: no shell, no TCP forwarding, no connections into the workspace; the playbook checks with `sshd -T` that the server applies this. The gateway job gets the key, and the workspace's host key for `known_hosts`, in its job script, like the certificates. Someone with the key could create sockets as the user where they may write and wait for connections; Dask only talks to them with the user's TLS certificate, which is in the same job script.
 
-- **Gateway proxy.** The gateway's SOCKS proxy on the workspace's `127.0.0.1` has no authentication and connects to anything the gateway's node can reach (OpenSSH's `PermitRemoteOpen` can't be limited to a network). Dask only sends connections to the worker network through it, but any process on the workspace could use it to reach the cluster's network, as network traffic from that node, not as your Slurm user. Dask itself stays protected by TLS. On a workspace where others have a shell, use the scheduler on the cluster instead.
+- **Gateway proxy.** Each user's gateway proxy is a Unix socket in their own directory (mode 700, socket 600): other users on the workspace can't use it. It has no authentication of its own and connects only to the worker network, as network traffic from the gateway's node (not as the user's Slurm user). On the node, the proxy's socket is in the job's private directory (mode 700). Dask itself stays protected by TLS.
 
-- JupyterLab runs as one user (`rsdat`) for the whole workspace. Its own login is disabled because SRC-Nginx does the SRAM login. It listens on `127.0.0.1` only. Everyone in the CO who can open the workspace shares this JupyterLab and its Slurm token. For per-user sessions, use JupyterHub instead (follow-up).
-- **Prefect API.** The machine API at `/prefect/machine-api/` is behind Prefect's password instead of the SRAM login, so the Dask workers can reach it; the UI and `/prefect/api/` stay behind SRAM. Anyone with the password can read and change flow runs. Everyone who can open this JupyterLab can read it (`PREFECT_API_AUTH_STRING`). It's stored in `/etc/rsdat/prefect-api-password` (root) and in `/etc/rsdat/prefect-*.env` (root and the `rsdat` group).
-- A token given as `rsdat_slurm_jwt` is stored in `/etc/rsdat/slurm.env`, readable only by root and the `rsdat` group.
+- **Slurm tokens** are per user (`~/.config/rsdat/slurm.env`, mode 600). A token given as `rsdat_slurm_jwt` is stored in `/etc/rsdat/slurm.env`, readable by root and the `rsdat` group, which every user's JupyterLab gets: then everyone acts on the cluster as that one Slurm user.
+- **Prefect** is one server for the workspace: every user sees every flow run. The machine API at `/prefect/machine-api/` is behind Prefect's password instead of the SRAM login, so the Dask workers can reach it; the UI and `/prefect/api/` stay behind SRAM. Anyone with the password can read and change flow runs. Every user's JupyterLab gets it (`PREFECT_API_AUTH_STRING`). It's stored in `/etc/rsdat/prefect-api-password` (root) and in `/etc/rsdat/prefect-*.env` (root and the `rsdat` group).
 
 ## Testing
 
@@ -246,30 +224,27 @@ None of them logs in to the cluster with SSH: the workspace only uses the Slurm 
 # once: build the Slurm test image (in a clone of the proxy client repo)
 docker build -t slurm-cli-proxy-test testing/slurm-container
 
-tests/run.sh                       # gateway (default); KEEP=1 to keep the containers
-SCHEDULER=cluster tests/run.sh     # scheduler on the cluster
-ROUTE=direct tests/run.sh          # scheduler in JupyterLab, direct connections
+tests/run.sh                       # KEEP=1 to keep the containers
 ```
 
-With the gateway or the scheduler on the cluster, the test blocks every connection from the workspace to the Slurm container except to slurmrestd, as the Snellius firewall does.
+The test blocks every connection from the workspace to the Slurm container except to slurmrestd, as the Snellius firewall does. The workspace has two accounts, as Research Cloud creates them for the CO: `testuser` (also the Slurm user) and `otheruser`; the mock SRAM login logs in whoever a request names.
 
 The checks:
 - A second playbook run changes nothing.
-- The services run.
-- JupyterLab is reachable through nginx and has the Dask and git extensions.
-- The Prefect UI, its assets and the API work under `/prefect/` (also without nginx), the API refuses requests without the password, and a flow runs against the server.
+- The services run (JupyterHub, the tunnel SSH server, Prefect, nginx).
+- Login: both users get their own JupyterLab through nginx, as their own account, with their own scheduler port, CA and tunnel key. Logging in without nginx's secret, as an SRAM user without an account, as `root` or as `rsdat` is refused, and a user's server refuses requests nginx sent for the other user.
+- The Dask and git extensions are installed.
+- The Prefect UI, its assets and the API work under `/prefect/`, the API refuses requests without the password, and a flow runs against the server.
 - A Prefect flow with `DaskTaskRunner` runs its tasks on the Slurm workers, and their states reach the Prefect server.
-- `sbatch`, `squeue` and `scancel` work through the REST API.
-- `RSDATSLURMCluster()` with the workspace defaults starts two workers on Slurm, over TLS, with the certificates shipped in the job script, listening in the worker network on the fixed port ranges.
-  - Gateway: the workers connect through the contact host, and the scheduler reaches them through the gateway job.
-  - Scheduler on the cluster: the scheduler job's tunnel answers on `127.0.0.1` of the workspace, and the workers get the scheduler's address in the cluster.
-  - Direct: the workers connect through the contact host.
-- The workers compute a result, `client.restart()` works (the scheduler reaches the nannies), the dashboard answers (through the tunnel when the scheduler is on the cluster), and all jobs, including the gateway, are cancelled on close.
+- `sbatch`, `squeue` and `scancel` work through the REST API, as the user.
+- `RSDATSLURMCluster()` with the defaults starts two workers on Slurm, over TLS, with the certificates shipped in the job script, listening in the worker network on the fixed port ranges; the workers connect to the user's own port on the contact host, and the scheduler reaches them through the gateway job's socket (mode 600, in a directory of mode 700).
+- The workers compute a result, `client.restart()` works (the scheduler reaches the nannies), the dashboard link goes through the user's JupyterLab, and all jobs, including the gateway, are cancelled on close.
 - A client that only knows the scheduler address connects with TLS from the config, and a plain `tcp://` client is refused.
-- Gateway: the gateway job ends when its process exits, or is killed with `-9`, without closing its cluster.
-- The Dask extension creates a cluster and scales it to one worker.
-- JupyterLab comes back after a restart.
+- The other user can't connect to the first user's gateway socket, nor to their scheduler (with their own certificate).
+- The gateway job is replaced before its walltime without a gap, and ends when its process exits, or is killed with `-9`, without closing its cluster.
+- The Dask extension creates a cluster and scales it to one worker, in the user's JupyterLab through nginx.
+- The users' servers keep running when JupyterHub restarts, and a server starts again after it stopped.
 - The jobs write their logs to `~/.rsdat/dask-logs` on the cluster and leave no certificates or keys on the node.
-- The tunnel key can't open a shell, `-L` forwards or `-R` on other addresses than `127.0.0.1`.
+- The tunnel key, from the cluster: no shell; no TCP forwards (`-R` or `-L`), no `-L` to Unix sockets; `-R` to a Unix socket only where the user may write (the socket is theirs, mode 600); not for another user, and not on port 22.
 
-Not covered: the worker image (the test cluster has no Apptainer; the workflow builds and checks the image), and real networks and SSH server settings of a Research Cloud workspace.
+Not covered: the worker image (the test cluster has no Apptainer; the workflow builds and checks the image), and real networks, accounts (SSSD/LDAP) and SSH server settings of a Research Cloud workspace.

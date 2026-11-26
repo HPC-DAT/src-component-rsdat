@@ -49,7 +49,7 @@
       PREFECT_API_AUTH_STRING={{ rsdat_user }}:{{ rsdat_prefect_password }}
       {% endif %}
   no_log: true
-  notify: Restart JupyterLab
+  notify: Restart JupyterHub
 
 - name: Resolve the workspace's public name locally
   when:

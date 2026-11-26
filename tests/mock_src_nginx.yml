@@ -1,7 +1,8 @@
 ---
 # Minimal stand-in for the SRC-Nginx component: nginx that includes
 # /etc/nginx/app-location-conf.d/*.conf and answers the SRAM auth subrequest (/validate)
-# with 200 and a 'Username' header. Test use only.
+# with 200 and a 'Username' header: the request's X-Test-User header (a different SRAM user per
+# test request), else "testuser". Test use only.
 - name: Mock SRC-Nginx
   hosts: localhost
   connection: local
@@ -24,15 +25,28 @@
           server {
               listen 80 default_server;
               server_name _;
+              # like SRC's: a subrequest to the auth service, whose Username header nginx reads
               location = /validate {
                   internal;
-                  add_header Username "mock-sram-user";
-                  return 200;
+                  proxy_pass http://127.0.0.1:8099/validate;
+                  proxy_pass_request_body off;
+                  proxy_set_header Content-Length "";
               }
               location @custom_401 {
                   return 302 /login-required;
               }
               include /etc/nginx/app-location-conf.d/*.conf;
+          }
+          map $http_x_test_user $mock_sram_user {
+              default $http_x_test_user;
+              ""      testuser;
+          }
+          server {
+              listen 127.0.0.1:8099;
+              location = /validate {
+                  add_header Username $mock_sram_user;
+                  return 200;
+              }
           }
 
     - name: Install nginx

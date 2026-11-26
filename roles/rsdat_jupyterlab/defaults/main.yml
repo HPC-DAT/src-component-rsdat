@@ -1,9 +1,34 @@
 ---
-# Directory JupyterLab opens in
-rsdat_jupyterlab_root_dir: "{{ rsdat_home }}"
+# --- JupyterHub: a JupyterLab for every user, as their own Unix account ---
 # Open the start-here notebook when someone opens JupyterLab (false: JupyterLab's own start page)
 rsdat_jupyterlab_open_start_here: true
 rsdat_start_here_dir: /opt/rsdat/share
+# Scripts for the users' servers
+rsdat_libexec_dir: /opt/rsdat/bin
+rsdat_singleuser_command: "{{ rsdat_libexec_dir }}/rsdat-singleuser"
+# Hub state (database, cookie secret, the users' scheduler ports)
+rsdat_jupyterhub_state_dir: /var/lib/rsdat/jupyterhub
+# Secret header nginx sends with the SRAM user name (generated; root only)
+rsdat_jupyterhub_proxy_secret_file: "{{ rsdat_config_dir }}/jupyterhub/proxy-secret"
+# Hub's own API (127.0.0.1) and the proxy's API
+rsdat_jupyterhub_api_port: 8081
+rsdat_jupyterhub_proxy_api_port: 8001
+# configurable-http-proxy (npm), the hub's proxy
+rsdat_chp_version: "4.6.3"
+rsdat_chp_command: /usr/local/bin/configurable-http-proxy
+# Who may log in: every SRAM user (SRC: the CO's members) with a Unix account here, UID at least
+# rsdat_jupyterhub_min_uid, not root, rsdat_user or rsdat_jupyterhub_blocked_users
+rsdat_jupyterhub_min_uid: 1000
+rsdat_jupyterhub_blocked_users: []
+# JupyterHub admins (SRAM/Unix user names): can see and stop other users' servers
+rsdat_jupyterhub_admin_users: []
+# Limits per user's server (systemd): e.g. "8G" and 2 (cores). "" = none
+rsdat_jupyterhub_mem_limit: ""
+rsdat_jupyterhub_cpu_limit: ""
+# NoNewPrivileges for the users' servers: no sudo in JupyterLab terminals (also for CO admins)
+rsdat_jupyterhub_disable_user_sudo: false
+# Only /dev/null, zero, random etc. in the users' servers (no GPUs)
+rsdat_jupyterhub_isolate_devices: false
 
 # --- Dask workers on Slurm (defaults for the Dask extension's "New" cluster button and for
 # dask_jobqueue.SLURMCluster() in notebooks; both can be overridden per cluster) ---
@@ -43,13 +68,38 @@ rsdat_dask_job_directory: ""
 # spilling there is slow and uses up the quota.
 rsdat_dask_local_directory: "${TMPDIR:-/tmp}"
 
-# --- Networking between the scheduler (in JupyterLab on this workspace) and the workers on
-# the cluster (see README, "Networking") ---
-# rsdat_dask_scheduler_location and rsdat_dask_worker_route: see group_vars/all.yml
+# --- Networking between the schedulers (in the users' JupyterLab on this workspace) and the
+# workers on the cluster (see README, "Networking") ---
 
-# --- gateway job (scheduler on the workspace, worker route "gateway") ---
-# Resources (partition and account: as the workers). One gateway per JupyterLab process,
-# shared by its clusters; resubmitted when it ends while clusters use it.
+# Network (CIDR) the workers listen on and advertise: one the compute nodes share, e.g. the
+# internal network "172.18.0.0/16" on Snellius (the public VLAN doesn't connect compute nodes
+# to each other). The schedulers reach it through the users' gateway jobs. Interface names
+# differ between node types, so the address is chosen by network when the job starts. Required.
+rsdat_dask_worker_network: ""
+# Fixed port ranges for workers and nannies, so a cluster firewall can allow them
+# ("" = random ports)
+rsdat_dask_worker_port: "40000:40099"
+rsdat_dask_nanny_port: "40100:40199"
+
+# Every user's scheduler listens on their own port from this range (first:last), assigned when
+# their JupyterLab first starts. The security group must allow the range from the compute
+# nodes. One cluster at a time per user.
+rsdat_dask_scheduler_ports: "8786:8835"
+# Address the schedulers listen on: "0.0.0.0" (all interfaces) or the workspace's public IP
+rsdat_dask_scheduler_host: "0.0.0.0"
+# Host the workers use to reach the scheduler (needs RSDATSLURMCluster, the Dask extension's
+# default). "" = the address the scheduler listens on.
+rsdat_dask_contact_host: "{{ rsdat_fqdn }}"
+
+# TLS between scheduler, workers and clients (recommended: anyone who can connect to a Dask
+# scheduler or worker can run code there). Every user gets their own CA and certificate in
+# ~/.config/rsdat/dask-tls when their JupyterLab first starts; workers receive them in the job
+# script. Requires RSDATSLURMCluster.
+rsdat_dask_tls: true
+
+# --- gateway job: the scheduler reaches the workers through it ---
+# One per user's JupyterLab process (kernel), shared by its clusters; resubmitted when it ends
+# while clusters use it.
 # Snellius charges at least 16 cores (and 1792 MiB per core) for a job on a shared node, so the
 # gateway job asks for that share, and its Dask worker (rsdat_dask_gateway_worker) uses it.
 # Elsewhere 1 core and 1GiB are enough for the tunnel alone.
@@ -72,53 +122,17 @@ rsdat_dask_gateway_worker_memory: "24GiB"
 # is gone without closing its clusters (e.g. a crash): it holds a lease connection to the job.
 # On a normal exit the process cancels the job right away.
 rsdat_dask_gateway_idle_timeout: 300
-
-# --- scheduler on the cluster ---
-# Resources of the scheduler job (partition and account: as the workers). The cluster's
-# workers stop when the scheduler job ends, so give it the longest walltime you need.
-rsdat_dask_scheduler_cores: 1
-rsdat_dask_scheduler_memory: "2GiB"
-rsdat_dask_scheduler_walltime: "12:00:00"
-rsdat_dask_scheduler_job_extra_directives: []
-# How long a new cluster waits for the scheduler (or gateway) job to start and its tunnel to
-# open (seconds)
-rsdat_dask_scheduler_start_timeout: 900
-# The scheduler (or gateway) job stops when it can't open its tunnel for this long (seconds)
+# How long a new cluster waits for the gateway job to start and its tunnel to open (seconds)
+rsdat_dask_gateway_start_timeout: 900
+# The gateway job stops when it can't open its tunnel for this long (seconds)
 rsdat_dask_tunnel_give_up: 600
 
-# --- SSH tunnel from the cluster to this workspace (scheduler on the cluster, or gateway) ---
-# SSH server the tunnel goes to: this workspace, reachable from the compute nodes
+# --- SSH server for the gateway tunnels (a separate one; port 22 isn't changed) ---
+# Each user's gateway job logs in as that user with their own tunnel key and may only create
+# Unix sockets in this workspace that forward to the job. The security group must allow this
+# port from the compute nodes.
 rsdat_dask_tunnel_host: "{{ rsdat_fqdn }}"
-rsdat_dask_tunnel_port: 22
-# Key the jobs log in with (as rsdat_user). It may only open listening ports on
-# 127.0.0.1 of this workspace (authorized_keys options); no shell, no other forwarding.
-rsdat_dask_tunnel_dir: "{{ rsdat_home }}/.config/rsdat/dask-tunnel"
+rsdat_dask_tunnel_port: 2222
 rsdat_dask_tunnel_host_key: /etc/ssh/ssh_host_ed25519_key.pub
-
-# --- scheduler on the workspace ---
-# Scheduler port; the workspace firewall/security group must allow it from the worker network.
-rsdat_dask_scheduler_port: 8786
-# Address the scheduler listens on: "0.0.0.0" (all interfaces) or the workspace's public IP
-rsdat_dask_scheduler_host: "0.0.0.0"
-# Host the workers use to reach the scheduler (needs RSDATSLURMCluster, the Dask extension's
-# default). "" = the address the scheduler listens on.
-rsdat_dask_contact_host: "{{ rsdat_fqdn }}"
-rsdat_dask_dashboard_port: 8787
-
-# TLS between scheduler, workers and clients (recommended: anyone who can connect to a Dask
-# scheduler or worker can run code there). The workspace gets its own CA and certificate in
-# rsdat_dask_tls_dir; workers receive them in the job script. Requires RSDATSLURMCluster.
-rsdat_dask_tls: true
-rsdat_dask_tls_dir: "{{ rsdat_home }}/.config/rsdat/dask-tls"
-
-# Network (CIDR) the workers (and a scheduler on the cluster) listen on and advertise: one the
-# compute nodes share, e.g. the internal network "172.18.0.0/16" on Snellius (the public VLAN
-# doesn't connect compute nodes to each other). With the gateway, the scheduler reaches this
-# network through the gateway job; with route "direct", the workspace must reach it.
-# Interface names differ between node types, so the address is chosen by network when the job
-# starts. "" = Dask's default (the interface of the node's default route).
-rsdat_dask_worker_network: ""
-# Fixed port ranges for workers and nannies, so a cluster firewall can allow them
-# ("" = random ports)
-rsdat_dask_worker_port: "40000:40099"
-rsdat_dask_nanny_port: "40100:40199"
+# Only members of these groups may open tunnels ([] = every account with a tunnel key)
+rsdat_dask_tunnel_allow_groups: []

@@ -1,0 +1,77 @@
+---
+# A separate SSH server for the users' gateway jobs (port rsdat_dask_tunnel_port): a job logs
+# in as its user with their tunnel key and may only create Unix sockets here that forward to
+# the job. The workspace's own SSH server (port 22) isn't changed.
+- name: Install OpenSSH server
+  ansible.builtin.apt:
+    name: openssh-server
+    state: present
+
+- name: SSH host key for the jobs' known_hosts
+  ansible.builtin.stat:
+    path: "{{ rsdat_dask_tunnel_host_key }}"
+  register: rsdat_host_key
+
+- name: Create the SSH host keys if missing
+  when: not rsdat_host_key.stat.exists
+  ansible.builtin.command:
+    cmd: ssh-keygen -A
+  changed_when: true
+
+- name: Stop if the SSH host key is missing
+  ansible.builtin.stat:
+    path: "{{ rsdat_dask_tunnel_host_key }}"
+  register: rsdat_host_key
+  failed_when: not rsdat_host_key.stat.exists
+
+# An earlier version of this component let the rsdat user receive the tunnels on port 22
+- name: Remove the old tunnel settings of the main SSH server
+  ansible.builtin.file:
+    path: /etc/ssh/sshd_config.d/rsdat-dask-tunnel.conf
+    state: absent
+  register: rsdat_old_sshd_dropin
+
+- name: Reload the main SSH server
+  when: rsdat_old_sshd_dropin.changed
+  ansible.builtin.systemd:
+    name: ssh
+    state: reloaded
+  failed_when: false
+
+- name: Tunnel SSH server configuration
+  ansible.builtin.template:
+    src: rsdat-tunnel-sshd_config.j2
+    dest: "{{ rsdat_config_dir }}/tunnel-sshd_config"
+    mode: "0644"
+    validate: /usr/sbin/sshd -t -f %s
+  register: rsdat_tunnel_sshd_config
+
+- name: Tunnel SSH server service
+  ansible.builtin.template:
+    src: rsdat-tunnel-sshd.service.j2
+    dest: /etc/systemd/system/rsdat-tunnel-sshd.service
+    mode: "0644"
+  register: rsdat_tunnel_sshd_unit
+
+- name: Start the tunnel SSH server
+  ansible.builtin.systemd:
+    name: rsdat-tunnel-sshd
+    enabled: true
+    state: "{{ 'restarted' if (rsdat_tunnel_sshd_config.changed or rsdat_tunnel_sshd_unit.changed) else 'started' }}"
+    daemon_reload: "{{ rsdat_tunnel_sshd_unit.changed }}"
+
+- name: Check what the tunnel SSH server allows
+  ansible.builtin.command:
+    cmd: /usr/sbin/sshd -T -f {{ rsdat_config_dir }}/tunnel-sshd_config -C user=nobody,host=compute-node,addr=192.0.2.1
+  register: rsdat_tunnel_sshd_effective
+  changed_when: false
+
+- name: Stop if it would allow more than Unix-socket forwards
+  ansible.builtin.assert:
+    that:
+      - "'allowtcpforwarding no' in rsdat_tunnel_sshd_effective.stdout_lines"
+      - "'allowstreamlocalforwarding remote' in rsdat_tunnel_sshd_effective.stdout_lines"
+      - "'forcecommand /bin/false' in rsdat_tunnel_sshd_effective.stdout_lines"
+      - "'passwordauthentication no' in rsdat_tunnel_sshd_effective.stdout_lines"
+      - "'permittty no' in rsdat_tunnel_sshd_effective.stdout_lines"
+    fail_msg: "{{ rsdat_config_dir }}/tunnel-sshd_config doesn't restrict the tunnels as expected"
