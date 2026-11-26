@@ -31,6 +31,8 @@ start_server() {
     web "$u" -L -o /dev/null "$HUB/hub/login?next=/jupyter/hub/spawn"
     for _ in $(seq 60); do
         web "$u" -L "$HUB/user/$u/lab" | grep -q '"baseUrl": *"/jupyter/user/'"$u"'/"' && return 0
+        # (the hub notices a server that stopped by itself within 30 s: then start it again)
+        web "$u" -L -o /dev/null "$HUB/hub/spawn"
         sleep 2
     done
     return 1
@@ -356,8 +358,9 @@ set -e
 u=$1
 web() { curl -fs -b /tmp/jar-$u -c /tmp/jar-$u -H "X-Test-User: $u" "$@"; }
 api=http://localhost/jupyter/user/$u/dask/clusters
-web -o /dev/null http://localhost/jupyter/user/$u/lab
-xsrf=$(awk '$6 == "_xsrf" {print $7}' /tmp/jar-$u | tail -1)
+web -L -o /dev/null http://localhost/jupyter/user/$u/lab
+# the user's server's own token (the hub has one too, for /jupyter/hub/)
+xsrf=$(awk -v p=/jupyter/user/$u/ '$3 == p && $6 == "_xsrf" {print $7}' /tmp/jar-$u | tail -1)
 req() { web -H "X-XSRFToken: $xsrf" "$@"; }
 # "New" button: create a cluster with the configured factory (RSDATSLURMCluster)
 id=$(req -X PUT "$api" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
