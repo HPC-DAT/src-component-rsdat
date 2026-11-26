@@ -76,7 +76,9 @@
 - name: Stop if it would allow more than Unix-socket forwards
   ansible.builtin.assert:
     that:
-      - "'allowtcpforwarding no' in rsdat_tunnel_sshd_effective.stdout_lines"
+      - "'allowtcpforwarding remote' in rsdat_tunnel_sshd_effective.stdout_lines"
+      - "'permitlisten none' in rsdat_tunnel_sshd_effective.stdout_lines"
+      - "'permitopen none' in rsdat_tunnel_sshd_effective.stdout_lines"
       - "'allowstreamlocalforwarding remote' in rsdat_tunnel_sshd_effective.stdout_lines"
       - "'forcecommand /bin/false' in rsdat_tunnel_sshd_effective.stdout_lines"
       - "'passwordauthentication no' in rsdat_tunnel_sshd_effective.stdout_lines"

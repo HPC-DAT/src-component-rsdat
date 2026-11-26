@@ -33,7 +33,11 @@ PermitUserEnvironment no
 PermitTunnel no
 X11Forwarding no
 AllowAgentForwarding no
-AllowTcpForwarding no
+# sshd needs remote TCP forwarding allowed for remote forwards to Unix sockets too; no TCP
+# port may be listened on (PermitListen) or connected to (PermitOpen, and no local forwards)
+AllowTcpForwarding remote
+PermitListen none
+PermitOpen none
 GatewayPorts no
 AllowStreamLocalForwarding remote
 StreamLocalBindMask 0177
