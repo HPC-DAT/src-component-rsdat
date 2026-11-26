@@ -25,7 +25,7 @@ Status: prototype (RS-DAT catalogue item for HPC-DAT). Tested on Ubuntu 24.04 in
 3. Set the component parameters (below). The required ones are `rsdat_slurm_api_url`, `rsdat_dask_worker_network` (on Snellius `172.18.0.0/16`, the internal network) and the worker environment: `rsdat_dask_worker_image` or `rsdat_dask_worker_python`.
 4. In the workspace's security group, allow from the compute nodes' egress addresses: TCP **2222** (the tunnel SSH server) and TCP **8786–8835** (the users' Dask schedulers, `rsdat_dask_scheduler_ports`).
 
-Users log in with SRAM and must have an account on the workspace: Research Cloud creates them for the CO's members.
+Users log in with SRAM and must have an account on the workspace: SRC-CO creates them for the CO's members (UID ≥ 1000, home directories mode 750), with Unix groups for their CO and SRAM roles (e.g. `rsc_co_<id>`, `src_co_admin`). This component doesn't create accounts; it sets up each user's certificate, tunnel key and scheduler port at their first login, so members who join later need no new deployment.
 
 Locally, on an Ubuntu machine with SRC-Nginx:
 
@@ -72,8 +72,9 @@ sudo ansible-playbook rsdat.yml \
 | `rsdat_dask_scheduler_host` | `0.0.0.0` | Address the schedulers listen on |
 | `rsdat_dask_contact_host` | `rsdat_fqdn` | Host the workers use to reach the scheduler (`""` = the scheduler's own address) |
 | `rsdat_dask_tls` | `true` | TLS between scheduler, workers and clients, with each user's own CA (see [Security notes](#security-notes)) |
-| `rsdat_jupyterhub_admin_users` | `[]` | JupyterHub admins: can see and stop other users' servers |
-| `rsdat_jupyterhub_blocked_users`, `rsdat_jupyterhub_min_uid` | `[]`, `1000` | Accounts that may not log in (besides `root` and `rsdat_user`), lowest UID that may |
+| `rsdat_jupyterhub_admin_groups`, `rsdat_jupyterhub_admin_users` | `[src_co_admin]`, `[]` | JupyterHub admins (can see and stop other users' servers): members of these Unix groups (on SRC, `src_co_admin` are the CO's admins, from SRAM) and these users |
+| `rsdat_jupyterhub_allowed_groups` | `[]` | If set, only members of these Unix groups may log in, e.g. the CO's group `rsc_co_<id>` |
+| `rsdat_jupyterhub_blocked_users`, `rsdat_jupyterhub_min_uid` | `[ubuntu]`, `1000` | Accounts that may not log in (besides `root` and `rsdat_user`), lowest UID that may |
 | `rsdat_jupyterhub_mem_limit`, `rsdat_jupyterhub_cpu_limit` | `""` | Limits per user's JupyterLab (systemd), e.g. `8G` and `2` |
 | `rsdat_jupyterhub_disable_user_sudo` | `false` | No sudo in the users' JupyterLab terminals (systemd's NoNewPrivileges), also for CO admins |
 | `rsdat_fqdn` | `workspace_fqdn`, else the VM's FQDN | Workspace host name. Research Cloud passes `workspace_fqdn` (e.g. `daskprefectsrv.advisorssrcdemo.src.surf-hosted.nl`). Set `rsdat_fqdn` to override |

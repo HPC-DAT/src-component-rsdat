@@ -24,6 +24,8 @@ c.RSDATRemoteUserAuthenticator.min_uid = {{ rsdat_jupyterhub_min_uid }}
 c.RSDATRemoteUserAuthenticator.blocked_names = {{ (['root', rsdat_user] + rsdat_jupyterhub_blocked_users | list) | to_json }}
 # everyone SRAM lets through and who has an account here (SRC: the CO's members)
 c.Authenticator.allow_all = True
+c.RSDATRemoteUserAuthenticator.allowed_groups = {{ rsdat_jupyterhub_allowed_groups | list | to_json }}
+c.RSDATRemoteUserAuthenticator.admin_groups = {{ rsdat_jupyterhub_admin_groups | list | to_json }}
 c.Authenticator.admin_users = set({{ rsdat_jupyterhub_admin_users | list | to_json }})
 # check the SRAM user (nginx's header) again after this many seconds and before every start
 c.Authenticator.auth_refresh_age = 60

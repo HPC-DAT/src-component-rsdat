@@ -16,11 +16,16 @@ rsdat_jupyterhub_proxy_api_port: 8001
 # configurable-http-proxy (npm), the hub's proxy
 rsdat_chp_version: "4.6.3"
 rsdat_chp_command: /usr/local/bin/configurable-http-proxy
-# Who may log in: every SRAM user (SRC: the CO's members) with a Unix account here, UID at least
-# rsdat_jupyterhub_min_uid, not root, rsdat_user or rsdat_jupyterhub_blocked_users
+# Who may log in: every SRAM user (SRC: the CO's members) with a Unix account here (SRC-CO
+# creates them), UID at least rsdat_jupyterhub_min_uid, not root, rsdat_user or
+# rsdat_jupyterhub_blocked_users (ubuntu: the image's own account), and, if set, in one of
+# rsdat_jupyterhub_allowed_groups (e.g. the CO's group, rsc_co_<id>)
 rsdat_jupyterhub_min_uid: 1000
-rsdat_jupyterhub_blocked_users: []
-# JupyterHub admins (SRAM/Unix user names): can see and stop other users' servers
+rsdat_jupyterhub_blocked_users: [ubuntu]
+rsdat_jupyterhub_allowed_groups: []
+# JupyterHub admins (can see and stop other users' servers): members of these Unix groups
+# (SRC: the CO's admins, from SRAM) and these user names
+rsdat_jupyterhub_admin_groups: [src_co_admin]
 rsdat_jupyterhub_admin_users: []
 # Limits per user's server (systemd): e.g. "8G" and 2 (cores). "" = none
 rsdat_jupyterhub_mem_limit: ""

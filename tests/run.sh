@@ -79,8 +79,10 @@ for _ in $(seq 60); do docker exec "$SLURM" scontrol ping 2>/dev/null | grep -q 
 TOKEN="$(docker exec "$SLURM" scontrol token username=testuser lifespan=7200 | cut -d= -f2)"
 
 # the CO members' accounts, as SRC creates them on a workspace
-docker exec "$WS" bash -c 'id testuser >/dev/null 2>&1 || useradd -m -u 1001 -s /bin/bash testuser
-    id otheruser >/dev/null 2>&1 || useradd -m -u 1002 -s /bin/bash otheruser'
+# (home directories mode 750, testuser a CO admin)
+docker exec "$WS" bash -c 'getent group src_co_admin >/dev/null || groupadd src_co_admin
+    id testuser >/dev/null 2>&1 || useradd -m -K HOME_MODE=0750 -u 1001 -s /bin/bash -G src_co_admin testuser
+    id otheruser >/dev/null 2>&1 || useradd -m -K HOME_MODE=0750 -u 1002 -s /bin/bash otheruser'
 
 echo "Copying component into the workspace..."
 docker exec "$WS" mkdir -p /opt/src-component-rsdat

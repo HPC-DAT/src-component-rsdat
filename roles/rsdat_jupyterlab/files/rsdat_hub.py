@@ -10,6 +10,7 @@
   another SRAM user (e.g. after a different person logged in to SRAM in the same browser).
 """
 import fcntl
+import grp
 import hmac
 import json
 import os
@@ -42,6 +43,10 @@ if Authenticator is not None:
         secret_file = Unicode(config=True, help="File with the secret nginx sends")
         min_uid = Integer(1000, config=True, help="Lowest UID that may log in")
         blocked_names = List(Unicode(), config=True, help="Accounts that may never log in")
+        allowed_groups = List(Unicode(), config=True,
+                              help="If set, only members of these Unix groups may log in")
+        admin_groups = List(Unicode(), config=True,
+                            help="Members of these Unix groups are JupyterHub admins")
 
         def _secret(self):
             with open(self.secret_file) as f:
@@ -57,6 +62,10 @@ if Authenticator is not None:
                 return None
             return (handler.request.headers.get(self.header) or "").strip() or None
 
+        def _groups(self, name):
+            entry = pwd.getpwnam(name)
+            return {g.gr_name for g in grp.getgrall() if name in g.gr_mem} | {grp.getgrgid(entry.pw_gid).gr_name}
+
         def _account_ok(self, name):
             if name in self.blocked_names:
                 return False
@@ -65,14 +74,23 @@ if Authenticator is not None:
             except KeyError:
                 self.log.warning("SRAM user %s has no account on this workspace", name)
                 return False
-            return entry.pw_uid >= self.min_uid
+            if entry.pw_uid < self.min_uid:
+                return False
+            if self.allowed_groups and not set(self.allowed_groups) & self._groups(name):
+                self.log.warning("%s is in none of the groups %s", name, self.allowed_groups)
+                return False
+            return True
 
         async def authenticate(self, handler, data=None):
             name = self._name_from(handler)
             if name is None:
                 return None
             name = self.normalize_username(name)
-            return name if self._account_ok(name) else None
+            if not self._account_ok(name):
+                return None
+            # admin from the groups at every login (None: leave it to admin_users)
+            admin = bool(set(self.admin_groups) & self._groups(name)) or None
+            return {"name": name, "admin": admin}
 
         async def refresh_user(self, user, handler=None):
             # the hub's cookie belongs to whoever logged in first: log in again when nginx

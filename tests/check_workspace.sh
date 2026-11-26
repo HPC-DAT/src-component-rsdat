@@ -48,6 +48,9 @@ if [ "${RSDAT_SHARED:-0}" != 1 ]; then
     check "$TESTUSER stores their own Slurm token" bash -c 'echo "SLURM_JWT=$RSDAT_TEST_TOKEN" | systemd-run --quiet --pipe --wait --collect --uid='"$TESTUSER"' --gid='"$TESTUSER"' -E HOME=/home/'"$TESTUSER"' /opt/rsdat/slurm-bin/rsdat-slurm-token && [ "$(stat -c "%U %a" /home/'"$TESTUSER"'/.config/rsdat/slurm.env)" = "'"$TESTUSER"' 600" ]'
     check "No workspace Slurm token; $OTHERUSER has none" bash -c '! grep -q SLURM_JWT /etc/rsdat/slurm.env && ! systemctl show -p SupplementaryGroups --value rsdat-jupyter-'"$OTHERUSER"' | grep -qw rsdat && ! systemd-run --quiet --pipe --wait --collect --uid='"$OTHERUSER"' --gid='"$OTHERUSER"' -E HOME=/home/'"$OTHERUSER"' /opt/rsdat/slurm-bin/squeue'
 fi
+check "JupyterHub admin from the src_co_admin group: $TESTUSER is, $OTHERUSER isn't" bash -c '
+    web() { curl -s -b /tmp/jar-$1 -H "X-Test-User: $1" '"$HUB"'/hub/api/user; }
+    web '"$TESTUSER"' | grep -q "\"admin\": *true" && web '"$OTHERUSER"' | grep -q "\"admin\": *false"'
 check "Each JupyterLab runs as its user" bash -c 'for u in '"$TESTUSER $OTHERUSER"'; do systemctl is-active -q rsdat-jupyter-$u && [ "$(ps -o user= -p "$(systemctl show -p MainPID --value rsdat-jupyter-$u)")" = "$u" ] || exit 1; done'
 check "Their own scheduler ports, in their Dask settings" bash -c '
     a=$(grep -oP "port: \K[0-9]+" /home/'"$TESTUSER"'/.config/dask/rsdat-user.yaml); b=$(grep -oP "port: \K[0-9]+" /home/'"$OTHERUSER"'/.config/dask/rsdat-user.yaml)
