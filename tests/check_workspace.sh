@@ -12,8 +12,9 @@ check() { local name="$1"; shift; if "$@" >/tmp/check.out 2>&1; then echo "PASS 
 # a command as a user, in a systemd unit like the one the hub starts their JupyterLab in
 run_as() {
     local u="$1"; shift
+    local groups=(); [ "${RSDAT_SHARED:-0}" = 1 ] && groups=(-p SupplementaryGroups=rsdat)
     systemd-run --quiet --pipe --wait --collect --uid="$u" --gid="$u" \
-        -p SupplementaryGroups=rsdat -p EnvironmentFile=-/etc/rsdat/prefect-client.env \
+        "${groups[@]}" -p EnvironmentFile=-/etc/rsdat/prefect-client.env \
         -p WorkingDirectory="/home/$u" -E HOME="/home/$u" -E USER="$u" \
         -E JUPYTERHUB_SERVICE_PREFIX="/jupyter/user/$u/" \
         -E PATH="/opt/rsdat/slurm-bin:$VENV/bin:/usr/local/bin:/usr/bin:/bin" \
@@ -43,7 +44,11 @@ check "SRAM user without an account here can't log in" bash -c '[ "$(curl -s -o 
 check "root and the service account can't log in" bash -c 'for u in root rsdat; do [ "$(curl -s -o /dev/null -w "%{http_code}" -H "X-Test-User: $u" '"$HUB"'/hub/login)" = 403 ] || exit 1; done'
 check "$TESTUSER logs in and gets their own JupyterLab" start_server "$TESTUSER"
 check "$OTHERUSER logs in and gets their own JupyterLab" start_server "$OTHERUSER"
-check "Each JupyterLab runs as its user" bash -c 'for u in '"$TESTUSER $OTHERUSER"'; do [ "$(systemctl show -p User --value rsdat-jupyter-$u)" = "$u" ] && systemctl is-active -q rsdat-jupyter-$u || exit 1; done'
+if [ "${RSDAT_SHARED:-0}" != 1 ]; then
+    check "$TESTUSER stores their own Slurm token" bash -c 'echo "SLURM_JWT=$RSDAT_TEST_TOKEN" | systemd-run --quiet --pipe --wait --collect --uid='"$TESTUSER"' --gid='"$TESTUSER"' -E HOME=/home/'"$TESTUSER"' /opt/rsdat/slurm-bin/rsdat-slurm-token && [ "$(stat -c "%U %a" /home/'"$TESTUSER"'/.config/rsdat/slurm.env)" = "'"$TESTUSER"' 600" ]'
+    check "No workspace Slurm token; $OTHERUSER has none" bash -c '! grep -q SLURM_JWT /etc/rsdat/slurm.env && ! systemctl show -p SupplementaryGroups --value rsdat-jupyter-'"$OTHERUSER"' | grep -qw rsdat && ! systemd-run --quiet --pipe --wait --collect --uid='"$OTHERUSER"' --gid='"$OTHERUSER"' -E HOME=/home/'"$OTHERUSER"' /opt/rsdat/slurm-bin/squeue'
+fi
+check "Each JupyterLab runs as its user" bash -c 'for u in '"$TESTUSER $OTHERUSER"'; do systemctl is-active -q rsdat-jupyter-$u && [ "$(ps -o user= -p "$(systemctl show -p MainPID --value rsdat-jupyter-$u)")" = "$u" ] || exit 1; done'
 check "Their own scheduler ports, in their Dask settings" bash -c '
     a=$(grep -oP "port: \K[0-9]+" /home/'"$TESTUSER"'/.config/dask/rsdat-user.yaml); b=$(grep -oP "port: \K[0-9]+" /home/'"$OTHERUSER"'/.config/dask/rsdat-user.yaml)
     echo "$a $b"; [ -n "$a" ] && [ -n "$b" ] && [ "$a" != "$b" ] && [ "$a" -ge 8786 ] && [ "$b" -le 8835 ]'
@@ -57,6 +62,18 @@ check "Own TLS certificate and tunnel key per user (mode 600, different CAs)" ba
 check "A request nginx sends for another SRAM user is refused by the user's server" bash -c '
     [ "$(curl -s -o /dev/null -w "%{http_code}" -b /tmp/jar-'"$TESTUSER"' -H "X-Test-User: '"$OTHERUSER"'" '"$HUB"'/user/'"$TESTUSER"'/api/status)" = 403 ]
     [ "$(curl -s -o /dev/null -w "%{http_code}" -b /tmp/jar-'"$TESTUSER"' -H "X-Test-User: '"$TESTUSER"'" '"$HUB"'/user/'"$TESTUSER"'/api/status)" = 200 ]'
+# nginx sends its secret only to the hub's own pages: a user's server (here a header dump
+# behind testuser's jupyter-server-proxy) never sees it
+run_as "$TESTUSER" "timeout 60 python3 -c '
+import http.server
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        open(\"/tmp/rsdat-headers.txt\", \"w\").write(str(self.headers))
+        self.send_response(200); self.end_headers(); self.wfile.write(b\"ok\")
+http.server.HTTPServer((\"127.0.0.1\", 18765), H).handle_request()'" &
+sleep 3
+web "$TESTUSER" -o /dev/null "$HUB/user/$TESTUSER/proxy/18765/headers"; wait
+check "A user's server doesn't get nginx's secret" bash -c 'test -s /tmp/rsdat-headers.txt && grep -qi "^remote_user: '"$TESTUSER"'" /tmp/rsdat-headers.txt && ! grep -qiF "$(cat /etc/rsdat/jupyterhub/proxy-secret)" /tmp/rsdat-headers.txt && ! grep -qi "x-rsdat-proxy-secret" /tmp/rsdat-headers.txt'
 check "Dask and git lab extensions installed" bash -c "$VENV/bin/jupyter labextension list 2>&1 | grep -q dask-labextension && $VENV/bin/jupyter labextension list 2>&1 | grep -q '@jupyterlab/git'"
 check "jupyter-server-proxy enabled" bash -c "$VENV/bin/jupyter server extension list 2>&1 | grep -q 'jupyter_server_proxy.*enabled'"
 check "Prefect API via nginx (/prefect/api/health)" bash -c 'wait_http() { for _ in $(seq 90); do curl -fs "$1" | grep -q true && return 0; sleep 2; done; return 1; }; wait_http http://localhost/prefect/api/health'
@@ -85,7 +102,10 @@ check "Prefect UI doesn't ask for the password behind the SRAM login" bash -c 'c
 check "Prefect flow runs against the server (JupyterLab environment)" as_user "python /tmp/prefect_check.py"
 check "Start-here notebook in the user's home, opened on login" bash -c 'test -s /home/'"$TESTUSER"'/RS-DAT-start-here.ipynb && [ "$(stat -c %U /home/'"$TESTUSER"'/RS-DAT-start-here.ipynb)" = '"$TESTUSER"' ] && grep -q "lab/tree/RS-DAT-start-here.ipynb" /etc/rsdat/jupyterhub/jupyterhub_config.py'
 check "New terminals show the Slurm token's state" as_user 'script -qc "bash -li -c exit" /dev/null | grep -q "Slurm token for testuser, valid until"'
-check "Workspace token's user in slurm.env" grep -qx "SLURM_USER=testuser" /etc/rsdat/slurm.env
+if [ "${RSDAT_SHARED:-0}" = 1 ]; then
+    check "Shared cluster mode: workspace token's user in slurm.env, $OTHERUSER uses it too" bash -c 'grep -qx "SLURM_USER=testuser" /etc/rsdat/slurm.env && systemctl show -p SupplementaryGroups --value rsdat-jupyter-'"$OTHERUSER"' | grep -qw rsdat'
+    check "$OTHERUSER runs Slurm commands with the shared token" run_as "$OTHERUSER" 'squeue >/dev/null'
+fi
 check "Slurm commands on PATH" as_user 'test "$(command -v sbatch)" = /opt/rsdat/slurm-bin/sbatch && squeue >/dev/null'
 cat > /tmp/sbatch_check.sh <<'SH'
 set -e

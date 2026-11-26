@@ -14,7 +14,9 @@ PasswordAuthentication no
 KbdInteractiveAuthentication no
 HostbasedAuthentication no
 PermitRootLogin no
-UsePAM no
+# as the main SSH server: PAM's account checks (an account without a password, as useradd
+# makes it, is "locked" for sshd without PAM)
+UsePAM yes
 AuthorizedKeysFile .config/rsdat/dask-tunnel/authorized_keys
 AuthorizedKeysCommand none
 AuthorizedPrincipalsFile none

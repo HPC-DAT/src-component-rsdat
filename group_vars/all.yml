@@ -55,3 +55,9 @@ rsdat_prefect_listen: "{{ '127.0.0.1' if rsdat_nginx_enabled | bool else '0.0.0.
 # Prefect API by its public name even where the VM can't reach its own public IP (OpenStack
 # floating IPs often can't). Only affects processes on the workspace.
 rsdat_fqdn_resolve_locally: true
+
+# Shared cluster mode: everyone on the workspace uses one Slurm token (rsdat_slurm_jwt, required
+# then), so they all act on the cluster as that one Slurm user, e.g. for a training on a shared
+# test cluster. Off (default): every user sets their own token (rsdat-slurm-token), and a
+# workspace token isn't accepted.
+rsdat_shared_cluster: false

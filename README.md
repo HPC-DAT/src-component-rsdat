@@ -43,7 +43,8 @@ sudo ansible-playbook rsdat.yml \
 |---|---|---|
 | `rsdat_slurm_api_url` | — (required) | Slurm REST API of the cluster, e.g. `https://slurm.snellius.surf.nl` |
 | `rsdat_slurm_api_check` | `true` | Check at deployment that `rsdat_slurm_api_url` answers; a new Dask cluster also checks the API first and fails within seconds with a clear message |
-| `rsdat_slurm_jwt` | `""` | Optional Slurm token (`scontrol token lifespan=…`) for everyone on the workspace; the Slurm user is read from the token. **Secret.** Users can also set their own token, see below |
+| `rsdat_shared_cluster` | `false` | Shared cluster mode: everyone on the workspace uses one Slurm token, `rsdat_slurm_jwt`, so they all act on the cluster as that one Slurm user (e.g. a training on a shared test cluster). Off: every user sets their own token, and `rsdat_slurm_jwt` isn't accepted |
+| `rsdat_slurm_jwt` | `""` | Shared cluster mode only (required there): the Slurm token (`scontrol token lifespan=…`) for everyone; the Slurm user is read from the token. **Secret** |
 | `rsdat_dask_worker_image` | the image built from this checkout's `worker-image/` | Worker image (see [Worker environment](#worker-environment)). Default: `<rsdat_dask_worker_image_repo>:req-<hash of worker-image/>`, the image with exactly the workspace's packages. Or a fixed tag, or a `.sif` file on the cluster |
 | `rsdat_dask_worker_image_repo` | `oras://ghcr.io/hpc-dat/src-component-rsdat-worker` | Where the workflow pushes the worker image |
 | `rsdat_dask_worker_python` | `""` | Instead of an image: a Python **on the cluster** with exactly the versions in `worker-image/requirements.txt` |
@@ -95,7 +96,7 @@ Dask, distributed and the serialization libraries are pinned in `worker-image/re
 
 **Start here.** Your JupyterLab opens `RS-DAT-start-here.ipynb`: how the workspace works, a cell to store your Slurm token, a check against the cluster, a first Dask cluster, Prefect, and what to do when something fails. It's your own copy, put in your home at your first login and never overwritten (the original is in `/opt/rsdat/share`). New terminals show whether a Slurm token is set and when it expires. `rsdat_jupyterlab_open_start_here: false` keeps JupyterLab's own start page.
 
-**Slurm token.** The Slurm REST API needs a token. Each user sets their own (a token given as `rsdat_slurm_jwt` is for everyone instead): open a terminal in JupyterLab and run:
+**Slurm token.** The Slurm REST API needs a token. Each user sets their own (in shared cluster mode, `rsdat_shared_cluster`, everyone uses the workspace's token instead, and a personal one overrides it): open a terminal in JupyterLab and run:
 
 ```bash
 rsdat-slurm-token        # paste the output of 'scontrol token lifespan=86400' run on the cluster
@@ -192,6 +193,8 @@ Every user's scheduler runs in their own JupyterLab, so it doesn't wait in the q
 - Notebooks that connect with `Client("tls://…")` from another kernel talk to the scheduler only, so they need no gateway. `client.run` and `gather` go through the scheduler too.
 - Traffic between the scheduler and the workers (task results, data the notebook gathers) goes through one SSH connection on the gateway's node.
 
+A direct route (the scheduler connecting to the workers itself, without a gateway) was removed with the multi-user setup; it can come back where the cluster's firewall lets the workspace reach the workers, or when the workspace runs next to the cluster. It's in the history before this change (`rsdat_dask_worker_route: direct`).
+
 ### Common
 
 - The worker network is picked by network, not interface name, because names differ per node type. Each job uses the node's address in `rsdat_dask_worker_network`, and stops with an error if the node has none.
@@ -200,7 +203,7 @@ Every user's scheduler runs in their own JupyterLab, so it doesn't wait in the q
 
 ## Security notes
 
-- **Login.** SRC-Nginx does the SRAM login and passes the user name to JupyterHub (`REMOTE_USER`), with a secret header (`/etc/rsdat/jupyterhub/proxy-secret`, root only). The hub's proxy listens on `127.0.0.1`, which every user on the workspace can reach; without the secret nobody is logged in there. The name must be an account on the workspace with a UID of at least 1000, not `root` or `rsdat_user`. The hub checks the name again every minute and before every start, and every user's JupyterLab refuses requests that nginx sent for another SRAM user (e.g. after someone else logged in to SRAM in the same browser).
+- **Login.** SRC-Nginx does the SRAM login and passes the user name to JupyterHub (`REMOTE_USER`), with a secret header (`/etc/rsdat/jupyterhub/proxy-secret`, root only; in nginx's configuration, root and `www-data`). The hub's proxy listens on `127.0.0.1`, which every user on the workspace can reach, so anyone with a shell there could send any `REMOTE_USER`: without the secret nobody is logged in. nginx sends the secret only with requests for the hub's own pages (`/jupyter/hub/`), not with those for the users' JupyterLab, which the proxy passes on with all their headers: otherwise a user could read it in their own server. Root on the workspace (on SRC: CO members with sudo) can read the secret, and so log in as anyone, as they could become anyone anyway. The name must be an account on the workspace with a UID of at least 1000, not `root` or `rsdat_user`. The hub checks the name again every minute and before every start, and every user's JupyterLab refuses requests that nginx sent for another SRAM user (e.g. after someone else logged in to SRAM in the same browser).
 - **Every user's JupyterLab runs as their own account** (SystemdSpawner: a systemd unit per user, with a private `/tmp`). The hub runs as root to start them. Users share the workspace's network: services that listen on `127.0.0.1` are reachable for everyone on it. JupyterLab and kernels protect themselves (tokens); the Dask dashboards (random ports on `127.0.0.1`) don't, so users can see each other's dashboards (not run anything there).
 - **Dask uses TLS** (`rsdat_dask_tls: true`), with **every user's own CA**. Anyone who can open a connection to a Dask scheduler or worker can run code there: as the user on the workspace, and as their Slurm user on the compute nodes. The schedulers' ports are reachable from the internet (as far as the security group allows), the workers' ports from the cluster network, which every cluster user shares.
   - Each user's JupyterLab creates a private CA and one certificate in `~/.config/rsdat/dask-tls` when it first starts (mode 600; the CA key is deleted afterwards). Their scheduler, workers and clients accept only certificates of that CA, so other users (with their own certificates) are refused as well.
@@ -213,7 +216,7 @@ Every user's scheduler runs in their own JupyterLab, so it doesn't wait in the q
 
 - **Gateway proxy.** Each user's gateway proxy is a Unix socket in their own directory (mode 700, socket 600): other users on the workspace can't use it. It has no authentication of its own and connects only to the worker network, as network traffic from the gateway's node (not as the user's Slurm user). On the node, the proxy's socket is in the job's private directory (mode 700). Dask itself stays protected by TLS.
 
-- **Slurm tokens** are per user (`~/.config/rsdat/slurm.env`, mode 600). A token given as `rsdat_slurm_jwt` is stored in `/etc/rsdat/slurm.env`, readable by root and the `rsdat` group, which every user's JupyterLab gets: then everyone acts on the cluster as that one Slurm user.
+- **Slurm tokens** are per user (`~/.config/rsdat/slurm.env`, mode 600). Only in shared cluster mode (`rsdat_shared_cluster`) is there a workspace token, `rsdat_slurm_jwt`, in `/etc/rsdat/slurm.env`, readable by root and the `rsdat` group, which every user's JupyterLab then gets: everyone acts on the cluster as that one Slurm user, and can cancel each other's jobs.
 - **Prefect** is one server for the workspace: every user sees every flow run. The machine API at `/prefect/machine-api/` is behind Prefect's password instead of the SRAM login, so the Dask workers can reach it; the UI and `/prefect/api/` stay behind SRAM. Anyone with the password can read and change flow runs. Every user's JupyterLab gets it (`PREFECT_API_AUTH_STRING`). It's stored in `/etc/rsdat/prefect-api-password` (root) and in `/etc/rsdat/prefect-*.env` (root and the `rsdat` group).
 
 ## Testing

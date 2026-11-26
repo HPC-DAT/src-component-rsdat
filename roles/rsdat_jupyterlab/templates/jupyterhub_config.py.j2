@@ -58,8 +58,10 @@ c.SystemdSpawner.mem_limit = "{{ rsdat_jupyterhub_mem_limit }}"
 c.SystemdSpawner.cpu_limit = {{ rsdat_jupyterhub_cpu_limit | float }}
 {% endif %}
 c.SystemdSpawner.unit_extra_properties = {
-    # reads the workspace's Slurm settings ({{ rsdat_config_dir }}/slurm.env)
+{% if rsdat_shared_cluster | bool %}
+    # shared cluster mode: reads the workspace's Slurm token ({{ rsdat_config_dir }}/slurm.env)
     "SupplementaryGroups": "{{ rsdat_user }}",
+{% endif %}
 {% if rsdat_prefect_enabled | bool %}
     # PREFECT_API_URL and PREFECT_API_AUTH_STRING (written by the Prefect role)
     "EnvironmentFile": "-{{ rsdat_config_dir }}/prefect-client.env",

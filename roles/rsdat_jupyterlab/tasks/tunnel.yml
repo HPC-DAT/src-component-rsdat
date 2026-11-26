@@ -38,6 +38,13 @@
     state: reloaded
   failed_when: false
 
+# sshd -t needs it (the main SSH server creates it when it runs)
+- name: Privilege separation directory of the SSH server
+  ansible.builtin.file:
+    path: /run/sshd
+    state: directory
+    mode: "0755"
+
 - name: Tunnel SSH server configuration
   ansible.builtin.template:
     src: rsdat-tunnel-sshd_config.j2

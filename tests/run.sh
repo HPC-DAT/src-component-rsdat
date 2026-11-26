@@ -16,6 +16,8 @@
 #   NETWORK_MODE    'bridge' (default: own docker network, works with Docker Desktop) or
 #                   'host' (workspace on the host network, for hosts that need a proxy)
 #   EXTRA_ENV       extra -e options for the ansible run (e.g. proxy settings)
+#   SHARED=1        shared cluster mode: one workspace Slurm token for everyone
+#                   (rsdat_shared_cluster); default: testuser stores their own token
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/.." && pwd)"
@@ -105,7 +107,7 @@ cat > /tmp/rsdat-test-vars.$$.yml <<VARS
 rsdat_fqdn: localhost
 rsdat_nginx_auth: sram
 rsdat_slurm_api_url: "$SLURM_URL"
-rsdat_slurm_jwt: "$TOKEN"
+$( [ "${SHARED:-0}" = 1 ] && printf 'rsdat_shared_cluster: true\nrsdat_slurm_jwt: "%s"' "$TOKEN" )
 rsdat_dask_worker_python: /opt/venv/bin/python
 rsdat_dask_queue: debug
 rsdat_dask_memory: 500MiB
@@ -132,7 +134,7 @@ grep -q "changed=0" /tmp/rsdat-second-run.log && echo "PASS idempotent" || { ech
 
 echo "== checks"
 docker exec -e RSDAT_EXPECT_WORKER_NET="$WORKER_NET" -e RSDAT_EXPECT_CONTACT_HOST="$CONTACT_HOST" \
-    -e RSDAT_GATEWAY_IDLE=30 \
+    -e RSDAT_GATEWAY_IDLE=30 -e RSDAT_SHARED="${SHARED:-0}" -e RSDAT_TEST_TOKEN="$TOKEN" \
     "$WS" bash /opt/src-component-rsdat/tests/check_workspace.sh
 if docker exec "$SLURM" sh -c 'grep -l "Start worker at" /home/testuser/.rsdat/dask-logs/*.log' >/dev/null 2>&1; then
     echo "PASS worker job logs in ~/.rsdat/dask-logs on the cluster (created by the job)"

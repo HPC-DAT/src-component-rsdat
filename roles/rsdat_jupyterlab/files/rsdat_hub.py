@@ -47,9 +47,12 @@ if Authenticator is not None:
             with open(self.secret_file) as f:
                 return f.read().strip()
 
-        def _name_from(self, handler):
+        def _has_secret(self, handler):
             given = handler.request.headers.get(self.secret_header, "")
-            if not given or not hmac.compare_digest(given, self._secret()):
+            return bool(given) and hmac.compare_digest(given, self._secret())
+
+        def _name_from(self, handler):
+            if not self._has_secret(handler):
                 self.log.warning("Login without the proxy secret from %s", handler.request.remote_ip)
                 return None
             return (handler.request.headers.get(self.header) or "").strip() or None
@@ -74,10 +77,12 @@ if Authenticator is not None:
         async def refresh_user(self, user, handler=None):
             # the hub's cookie belongs to whoever logged in first: log in again when nginx
             # now sends someone else (another SRAM login in the same browser)
-            if handler is None:
+            # (only requests from nginx to the hub's own pages carry the secret; others, e.g.
+            # the users' servers calling the hub's API with their token, are left alone)
+            if handler is None or not self._has_secret(handler):
                 return True
-            name = self._name_from(handler)
-            return name is not None and self.normalize_username(name) == user.name
+            name = (handler.request.headers.get(self.header) or "").strip()
+            return bool(name) and self.normalize_username(name) == user.name
 
         def get_handlers(self, app):
             return [(r"/login", RSDATLoginHandler)]

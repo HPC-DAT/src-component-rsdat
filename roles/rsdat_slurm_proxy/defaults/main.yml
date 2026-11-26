@@ -2,8 +2,9 @@
 # Slurm REST API (slurmrestd) of the cluster the Dask workers run on, e.g.
 # https://slurm.snellius.surf.nl . Required.
 rsdat_slurm_api_url: ""
-# Slurm token (scontrol token lifespan=...) for everyone on the workspace; its user is read from
-# the token. Optional: users can set their own with 'rsdat-slurm-token'. Treat it as a secret.
+# Slurm token (scontrol token lifespan=...) for everyone on the workspace, only with
+# rsdat_shared_cluster: true; its user is read from the token. Otherwise every user sets their
+# own with 'rsdat-slurm-token'. Treat it as a secret.
 rsdat_slurm_jwt: ""
 # Slurm commands provided through the proxy
 rsdat_slurm_commands: [sbatch, squeue, sinfo, scontrol, scancel]

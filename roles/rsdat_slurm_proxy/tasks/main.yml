@@ -4,6 +4,14 @@
     that: rsdat_slurm_api_url | length > 0
     fail_msg: "Set rsdat_slurm_api_url to the Slurm REST API of the cluster (e.g. https://slurm.snellius.surf.nl)."
 
+- name: Check the Slurm token mode
+  ansible.builtin.assert:
+    that: (rsdat_slurm_jwt | length > 0) == (rsdat_shared_cluster | bool)
+    fail_msg: >-
+      {{ 'rsdat_shared_cluster: true needs rsdat_slurm_jwt, the token everyone on the workspace uses.'
+         if rsdat_shared_cluster | bool else
+         'rsdat_slurm_jwt is a token for everyone on the workspace: only with rsdat_shared_cluster: true. Otherwise every user sets their own (rsdat-slurm-token).' }}
+
 # Without a token slurmrestd answers 401 (or 403): reachable, and it serves the API version the
 # proxy client uses. A connection error or a 404 means a wrong URL (or no v0.0.43).
 - name: Check that the Slurm REST API answers
