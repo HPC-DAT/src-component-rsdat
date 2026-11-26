@@ -149,7 +149,8 @@ if contact:
     assert f"tls://{contact}:{port}" in script, "workers don't get the contact host"
 cluster.scale(jobs=2)
 with Client(cluster) as client:
-    client.wait_for_workers(2, timeout=240)
+    # two worker jobs and the gateway job's worker (which may join last)
+    client.wait_for_workers(3, timeout=240)
     total = client.submit(sum, client.map(lambda x: x * x, range(100))).result(timeout=60)
     assert total == sum(x * x for x in range(100)), total
     workers = client.scheduler_info()["workers"]
@@ -169,7 +170,7 @@ with Client(cluster) as client:
     assert (os.stat(os.path.dirname(_GATEWAY.path)).st_mode & 0o777) == 0o700
     # the scheduler can reach the nannies (restart) and results reach this notebook
     client.restart()
-    client.wait_for_workers(2, timeout=120)
+    client.wait_for_workers(3, timeout=120)
     assert client.submit(lambda: 7).result(timeout=60) == 7
     print("dashboard:", cluster.dashboard_link)
     assert cluster.dashboard_link.startswith(f"/jupyter/user/{os.environ['USER']}/proxy/"), cluster.dashboard_link
